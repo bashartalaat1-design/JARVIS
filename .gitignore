@@ -9,3 +9,8 @@ logs/*
 !logs/.gitkeep
 data/*
 !data/.gitkeep
+.venv/
+node_modules/
+dist/
+__pycache__/
+.env
