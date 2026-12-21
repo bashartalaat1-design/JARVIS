@@ -1,8 +1,10 @@
-# JARVIS v0.9.0
+# JARVIS v0.11.0 (merged)
 
-> **Project roadmap and implementation record (Arabic):** [PROJECT_MASTER_PLAN_AR.md](PROJECT_MASTER_PLAN_AR.md) — architecture, completed phases, safety boundaries, verification, and next steps.
+> **What is new in this merge, what to run, and what still needs one Windows run:** [MERGE-NOTES-AR.md](MERGE-NOTES-AR.md).
+>
+> **Project roadmap and implementation record (Arabic):** [PROJECT_MASTER_PLAN_AR.md](PROJECT_MASTER_PLAN_AR.md) — architecture, completed phases, safety boundaries, verification, and next steps. It still describes v0.9.0; the merge notes list what came after it.
 
-A local-first bilingual Windows desktop assistant with local Ollama chat, conversation memory, plan-only planning, optional neural voice, read-only public web research, approved-folder file intelligence, and preview-first terminal/application actions.
+A local-first bilingual Windows desktop assistant with cloud or local AI chat, conversation memory, plan-only planning, optional neural voice, read-only public web research, approved-folder file intelligence, preview-first terminal and application actions, WhatsApp Desktop control through UI Automation, Windows message notifications, file actions with undo, and a browser service.
 
 ## Requirements
 

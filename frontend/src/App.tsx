@@ -1,4 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import HudBackdrop from './hud/HudBackdrop';
+import Panel from './hud/Panel';
+import SignalCard from './hud/SignalCard';
+import VoiceCore, { type CoreState } from './hud/VoiceCore';
+import { useMicrophone } from './hud/useMicrophone';
 
 type Health = { status: string; app: string; version: string; model: string };
 type AIStatus = { provider: string; connected: boolean; model: string; model_available: boolean; available_models: string[] };
@@ -22,14 +27,16 @@ type FileAnalysis = { analysis: string; root_label: string; relative_path: strin
 type FileBrowseItem = { name: string; relative_path: string; kind: 'folder' | 'file'; extension: string; size_bytes: number };
 type FileBrowseResult = { root_id: string; root_label: string; relative_path: string; items: FileBrowseItem[] };
 type TerminalActionDefinition = { action: string; title: string; description: string; category: 'diagnostic' | 'application'; command_preview: string; requires_approval: boolean };
-type TerminalPreview = { preview_id: string; action: string; title: string; description: string; category: string; command_preview: string; requires_confirmation: boolean; expires_in_seconds: number; execution_mode: string };
+// destructive/target are optional so a future backend can mark an action as
+// irreversible and name the thing being changed; the UI already handles both.
+type TerminalPreview = { preview_id: string; action: string; title: string; description: string; category: string; command_preview: string; requires_confirmation: boolean; expires_in_seconds: number; execution_mode: string; destructive?: boolean; target?: string };
 type TerminalResult = { action: string; kind: string; exit_code: number; stdout: string; stderr: string; completed: boolean; launched?: boolean; process_id?: number };
 type ScreenCapture = { url: string; width: number; height: number; capturedAt: string };
 type VisionStatus = { provider: string; connected: boolean; model: string; model_available: boolean; supports_images: boolean };
 type VisionAnalysis = { analysis: string; model: string; dimensions: { width: number; height: number; processed_width: number; processed_height: number }; local_only: boolean; read_only: boolean };
 type ScreenControl = { control_type: string; name: string; automation_id: string; enabled: boolean; visible: boolean; bounds: { left: number; top: number; right: number; bottom: number } };
 type ScreenElements = { window: { title: string; process_id: number; window_handle: number }; controls: ScreenControl[]; count: number; read_only: boolean; values_excluded: boolean; on_demand: boolean };
-type ScreenClickPreview = { preview_id: string; window_title: string; process_id: number; control_type: string; name: string; automation_id: string; bounds: ScreenControl['bounds']; description: string; expires_in_seconds: number; requires_confirmation: boolean };
+type ScreenClickPreview = { preview_id: string; window_title: string; process_id: number; control_type: string; name: string; automation_id: string; bounds: ScreenControl['bounds']; description: string; expires_in_seconds: number; requires_confirmation: boolean; destructive?: boolean; target?: string };
 type ScreenClickResult = { status: string; window_title: string; process_id: number; name: string; automation_id: string; single_click: boolean; read_only_inspection_after_click_required: boolean };
 const SAFE_UI_CLICK_NAMES = new Set(['back','forward','refresh','reload','previous','home','view','expand','collapse','help','details']);
 type TaskPlan = {
@@ -44,7 +51,57 @@ type TaskPlan = {
   complexity: 'low' | 'medium' | 'high';
   execution_mode: 'plan_only';
 };
+type Confirmation = {
+  id: string;
+  question: string;
+  detail: string;
+  destructive: boolean;
+  target: string;
+  /** The exact sentence to say when the action is irreversible. */
+  phrase: string;
+  status: 'asking' | 'listening' | 'needs-name' | 'answered';
+  heard: string;
+  accepted: boolean | null;
+  accept: () => void;
+  reject: () => void;
+};
+
+const YES_WORDS = new Set(['ايوه', 'ايوة', 'ايوا', 'نعم', 'تمام', 'موافق', 'اكد', 'ماشي', 'yes', 'yeah', 'yep', 'ok', 'okay', 'confirm', 'sure']);
+const NO_WORDS = new Set(['لا', 'مش', 'الغاء', 'بلاش', 'خلاص', 'no', 'nope', 'cancel', 'stop', 'abort']);
+
+/** Lowercase, strip Arabic diacritics and unify alef/ya/ta-marbuta so spoken answers match reliably. */
+function normalizeSpeech(text: string) {
+  return text
+    .toLowerCase()
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/[^\p{L}\p{N}\s.]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const saysYes = (normalized: string) => normalized.split(' ').some(word => YES_WORDS.has(word)) || normalized.includes('do it') || normalized.includes('go ahead');
+const saysNo = (normalized: string) => normalized.split(' ').some(word => NO_WORDS.has(word));
+
 const API = 'http://127.0.0.1:8765';
+
+const NAV_ITEMS = [
+  { glyph: '◈', label: 'Overview', drawer: 'conversation' },
+  { glyph: '⌕', label: 'Research', drawer: 'web' },
+  { glyph: '▤', label: 'Files', drawer: 'files' },
+  { glyph: '⌘', label: 'Terminal', drawer: 'terminal' },
+  { glyph: '◷', label: 'Task history', drawer: 'conversation' },
+];
+
+const MODULES = [
+  { glyph: '✧', title: 'Cognitive Core', detail: 'Chat, context memory and task planning' },
+  { glyph: '♫', title: 'Neural Voice', detail: 'Egyptian Arabic and English · online' },
+  { glyph: '⌕', title: 'Web Intelligence', detail: 'Search, read and cite public pages' },
+  { glyph: '▤', title: 'File Intelligence', detail: 'Approved folders · PDF, Word, Excel and code' },
+  { glyph: '⌘', title: 'Terminal & App Control', detail: 'Preview-first · fixed allowlist · no shell' },
+];
 
 function getConversationId(): string {
   const key = 'jarvis.conversationId';
@@ -112,10 +169,17 @@ export default function App() {
   const [voiceEnabled, setVoiceEnabled] = useState(() => window.localStorage.getItem('jarvis.voiceEnabled') === 'true');
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voiceError, setVoiceError] = useState('');
+  // Wall clock for the header readout. Display only, nothing depends on it.
+  const [clock, setClock] = useState(() => new Date());
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const voiceRequestRef = useRef<AbortController | null>(null);
   const voiceEnabledRef = useRef(voiceEnabled);
+
+  useEffect(() => {
+    const tick = window.setInterval(() => setClock(new Date()), 1000);
+    return () => window.clearInterval(tick);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -203,8 +267,9 @@ export default function App() {
     setVoiceBusy(false);
   }
 
-  async function speakText(text: string) {
+  async function speakText(text: string, onDone?: () => void) {
     stopSpeech();
+    speechDoneRef.current = onDone ?? null;
     const controller = new AbortController();
     voiceRequestRef.current = controller;
     setVoiceError('');
@@ -241,6 +306,7 @@ export default function App() {
           voiceRequestRef.current = null;
           setVoiceBusy(false);
         }
+        fireSpeechDone();
       };
 
       audio.onended = finishPlayback;
@@ -256,6 +322,7 @@ export default function App() {
       setVoiceBusy(false);
       const reason = error instanceof Error ? error.message : 'تعذر تشغيل الصوت.';
       setVoiceError(reason);
+      fireSpeechDone();
     }
   }
 
@@ -269,7 +336,12 @@ export default function App() {
 
   async function sendMessage(event: React.FormEvent) {
     event.preventDefault();
-    const text = input.trim();
+    await submitMessage(input);
+  }
+
+  /** Shared send path for the text box and for a recognised spoken sentence. */
+  async function submitMessage(raw: string) {
+    const text = raw.trim();
     if (!text || busy || planning) return;
     setMessages(items => [...items, { role: 'user', text }]);
     setInput('');
@@ -579,7 +651,18 @@ export default function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? 'This control cannot be clicked safely.');
-      setUiClickPreview(data as ScreenClickPreview);
+      const preview = data as ScreenClickPreview;
+      setUiClickPreview(preview);
+      // Ask out loud before a single click lands on the real desktop.
+      askConfirmation({
+        question: `Click ${preview.name} in ${preview.window_title}?`,
+        detail: preview.description,
+        destructive: preview.destructive === true,
+        target: preview.target ?? preview.name,
+        phrase: preview.destructive ? `أيوه، ${preview.target ?? preview.name}` : 'أيوه',
+        accept: () => void runScreenClick(preview),
+        reject: () => void cancelScreenClick(preview),
+      });
     } catch (error) {
       setUiClickError(error instanceof Error ? error.message : 'Could not prepare the click preview.');
     } finally {
@@ -589,12 +672,17 @@ export default function App() {
 
   async function executeScreenClick() {
     if (!uiClickPreview || !uiClickApproved || uiClickBusy) return;
+    await runScreenClick(uiClickPreview);
+  }
+
+  async function runScreenClick(preview: ScreenClickPreview) {
+    if (uiClickBusy) return;
     setUiClickBusy(true);
     setUiClickError('');
     try {
       const response = await fetch(`${API}/api/screen/click/execute`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preview_id: uiClickPreview.preview_id, confirmed: true }),
+        body: JSON.stringify({ preview_id: preview.preview_id, confirmed: true }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? 'The approved click was blocked.');
@@ -609,8 +697,8 @@ export default function App() {
     }
   }
 
-  async function cancelScreenClick() {
-    const previewId = uiClickPreview?.preview_id;
+  async function cancelScreenClick(target?: ScreenClickPreview | null) {
+    const previewId = (target ?? uiClickPreview)?.preview_id;
     setUiClickPreview(null);
     setUiClickApproved(false);
     setUiClickError('');
@@ -678,7 +766,20 @@ export default function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? 'تعذر تجهيز معاينة الأمر.');
-      setTerminalPreview(data as TerminalPreview);
+      const preview = data as TerminalPreview;
+      setTerminalPreview(preview);
+      // The spoken loop: JARVIS asks, he answers, and only then does it run.
+      askConfirmation({
+        question: preview.destructive
+          ? `${preview.title}. This one cannot be undone.`
+          : `${preview.title} — shall I run it?`,
+        detail: preview.command_preview,
+        destructive: preview.destructive === true,
+        target: preview.target ?? preview.title,
+        phrase: preview.destructive ? `أيوه، ${preview.target ?? preview.title}` : 'أيوه',
+        accept: () => { setTerminalApproved(true); void runTerminalPreview(preview); },
+        reject: () => cancelTerminalPreview(preview),
+      });
     } catch (error) {
       setTerminalError(error instanceof Error ? error.message : 'تعذر تجهيز معاينة الأمر.');
     } finally {
@@ -688,12 +789,17 @@ export default function App() {
 
   async function executeTerminalPreview() {
     if (!terminalPreview || !terminalApproved || terminalBusy) return;
+    await runTerminalPreview(terminalPreview);
+  }
+
+  async function runTerminalPreview(preview: TerminalPreview) {
+    if (terminalBusy) return;
     setTerminalBusy(true);
     setTerminalError('');
     try {
       const response = await fetch(`${API}/api/terminal/execute`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preview_id: terminalPreview.preview_id, confirmed: true }),
+        body: JSON.stringify({ preview_id: preview.preview_id, confirmed: true }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? 'تعذر تنفيذ الإجراء الموافق عليه.');
@@ -707,8 +813,8 @@ export default function App() {
     }
   }
 
-  function cancelTerminalPreview() {
-    const previewId = terminalPreview?.preview_id;
+  function cancelTerminalPreview(target?: TerminalPreview | null) {
+    const previewId = (target ?? terminalPreview)?.preview_id;
     setTerminalPreview(null);
     setTerminalApproved(false);
     setTerminalError('');
@@ -720,227 +826,620 @@ export default function App() {
     }
   }
 
-  const browseSegments = fileBrowsePath.split(/[\\/]+/).filter(Boolean);
+  /* ---------------------------------------------------------------- voice ---
+     Voice-first layer: the microphone, the spoken confirmation loop, and the
+     drawer state for the panels that are now secondary. */
 
-  return <main className="shell">
-    <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">J</div><div><b>JARVIS</b><small>COMMAND CENTER</small></div></div>
-      <div className="nav-label">WORKSPACE</div>
-      <div className="nav-item active">◈ <span>Overview</span></div>
-      <div className="nav-item">⌕ <span>Research</span></div>
-      <div className="nav-item">▤ <span>Files</span></div>
-      <div className="nav-item">⌘ <span>Terminal</span></div>
-      <div className="nav-item">◷ <span>Task history</span></div>
-      <div className="sidebar-bottom"><span className="dot"/> Local workspace</div>
-    </aside>
-    <section className="main-panel">
-      <header className="topbar">
-        <div><span className="eyebrow">PERSONAL AI SYSTEM</span><h1>Good evening.</h1><p>Your command center is ready.</p></div>
-        <div className="topbar-actions">
-          <label className="voice-toggle">
-            <input type="checkbox" checked={voiceEnabled} onChange={event => toggleVoice(event.target.checked)}/>
-            <span>{voiceEnabled ? 'Auto voice on' : 'Enable voice'}</span>
-          </label>
-          {voiceBusy && <button type="button" className="stop-voice" onClick={stopSpeech}>Stop voice</button>}
-          <div className="status-pill"><span className="dot"/>{health?.status === 'ok' ? 'CORE ONLINE' : 'API OFFLINE'}</div>
+  const [openDrawers, setOpenDrawers] = useState<Record<string, boolean>>({});
+  const [speechLang, setSpeechLang] = useState('ar-EG');
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const confirmRef = useRef<Confirmation | null>(null);
+  const speechDoneRef = useRef<(() => void) | null>(null);
+  const microphone = useMicrophone(handleVoiceInput);
+
+  function fireSpeechDone() {
+    const done = speechDoneRef.current;
+    speechDoneRef.current = null;
+    done?.();
+  }
+
+  /** Every recognised sentence lands here: answer a pending question, or send it as a message. */
+  function handleVoiceInput(text: string) {
+    const pending = confirmRef.current;
+    if (pending) {
+      resolveConfirmation(pending, text);
+      return;
+    }
+    void submitMessage(text);
+  }
+
+  function resolveConfirmation(pending: Confirmation, text: string) {
+    const normalized = normalizeSpeech(text);
+    const yes = saysYes(normalized);
+    const no = saysNo(normalized);
+    const namesTarget = !pending.destructive || normalized.includes(normalizeSpeech(pending.target));
+
+    if (yes && !no && !namesTarget) {
+      // Destructive actions need the object named, not just "yes".
+      setConfirmation(current => current && current.id === pending.id ? { ...current, status: 'needs-name', heard: text } : current);
+      window.setTimeout(() => {
+        if (confirmRef.current?.id === pending.id) void microphone.start();
+      }, 700);
+      return;
+    }
+
+    const accepted = yes && !no && namesTarget;
+    confirmRef.current = null;
+    setConfirmation(current => current && current.id === pending.id ? { ...current, status: 'answered', heard: text, accepted } : current);
+    microphone.stop();
+    if (accepted) pending.accept();
+    else pending.reject();
+    window.setTimeout(() => setConfirmation(current => current?.id === pending.id ? null : current), 2800);
+  }
+
+  function askConfirmation(init: Omit<Confirmation, 'id' | 'status' | 'heard' | 'accepted'>) {
+    const pending: Confirmation = { ...init, id: `cfm-${Date.now()}`, status: 'asking', heard: '', accepted: null };
+    confirmRef.current = pending;
+    setConfirmation(pending);
+    // Ask out loud, then open the microphone once the question has finished.
+    speakText(init.question, () => {
+      setConfirmation(current => current && current.id === pending.id ? { ...current, status: 'listening' } : current);
+      void microphone.start();
+    });
+  }
+
+  function dismissConfirmation() {
+    confirmRef.current = null;
+    setConfirmation(null);
+    microphone.stop();
+  }
+
+  function toggleMicrophone() {
+    if (microphone.listening) microphone.stop();
+    else void microphone.start();
+  }
+
+  function toggleDrawer(id: string) {
+    setOpenDrawers(current => ({ ...current, [id]: !current[id] }));
+  }
+
+  const browseSegments = fileBrowsePath.split(/[\\/]+/).filter(Boolean);
+  const coreOnline = health?.status === 'ok';
+  const selectedTerminalAction = terminalActions.find(action => action.action === terminalSelectedAction);
+  const lastUser = [...messages].reverse().find(item => item.role === 'user');
+  const lastAssistant = [...messages].reverse().find(item => item.role === 'assistant');
+  const confirming = confirmation !== null && confirmation.status !== 'answered';
+  const coreState: CoreState = confirming
+    ? (microphone.listening ? 'confirming' : 'speaking')
+    : microphone.listening ? 'listening'
+      : (busy || planning) ? 'thinking'
+        : voiceBusy ? 'speaking'
+          : coreOnline ? 'idle' : 'offline';
+
+  return <div className="hud">
+    <HudBackdrop />
+
+    <header className="top">
+      <div className="top-brand">
+        <span className="brand-glyph" aria-hidden="true">
+          <svg viewBox="0 0 40 40" focusable="false">
+            <circle cx="20" cy="20" r="18" fill="none" stroke="#6fe3ff" strokeOpacity="0.35" strokeWidth="1" />
+            <circle cx="20" cy="20" r="13" fill="none" stroke="#6fe3ff" strokeOpacity="0.6" strokeWidth="1" strokeDasharray="3 4" />
+            <path d="M20 8 L29 20 L20 32 L11 20 Z" fill="none" stroke="#bff4ff" strokeOpacity="0.85" strokeWidth="1.2" />
+            <circle cx="20" cy="20" r="2.2" fill="#bff4ff" />
+          </svg>
+        </span>
+        <div className="brand-text">
+          <b>JARVIS</b>
+          <small>LOCAL COMMAND SYSTEM</small>
         </div>
-      </header>
-      <section className="stats">
-        <article className="stat-card"><span>CORE STATUS</span><strong>{health?.status === 'ok' ? 'Online' : 'Offline'}</strong><small>Local API · 127.0.0.1:8765</small></article>
-        <article className="stat-card"><span>AI MODEL</span><strong>{aiStatus?.connected ? (aiStatus.model_available ? aiStatus.model : 'Model missing') : 'Offline'}</strong><small>{aiStatus?.connected ? 'Local API connected · model available' : 'Ollama service unavailable'}</small></article>
-        <article className="stat-card"><span>WORK MODE</span><strong>Hybrid</strong><small>Local-first architecture</small></article>
-      </section>
-      <section className="content-grid">
-        <article className="chat-card">
-          <div className="card-heading"><div><span className="eyebrow">ASSISTANT</span><h2>Conversation</h2></div><span className="live-label">● LOCAL MEMORY</span></div>
-          <div className="messages">
-            {messages.map((message, index) => <div className={`message ${message.role}`} key={index}>
-              <span>{message.role === 'user' ? 'YOU' : 'JARVIS'}</span>
-              <p>{message.text}</p>
-              {message.role === 'assistant' && <button type="button" className="speak-button" onClick={() => void speakText(message.text)} disabled={voiceBusy}>▶ Listen</button>}
-            </div>)}
-            {(busy || planning) && <div className="message assistant"><span>JARVIS</span><p>{planning ? 'Building a task plan…' : 'Thinking…'}</p></div>}
-          </div>
-          <form className="composer" onSubmit={sendMessage}>
-            <input value={input} onChange={event => setInput(event.target.value)} placeholder="Message JARVIS…" aria-label="Message JARVIS"/>
-            <div className="composer-buttons">
-              <button type="submit" disabled={busy || planning || !input.trim()}>Send</button>
-              <button type="button" className="secondary" onClick={createPlan} disabled={busy || planning || !input.trim()}>{planning ? 'Planning…' : 'Plan task'}</button>
-            </div>
-          </form>
-          <p className="disclaimer">Planning proposes steps only; it does not execute them.</p>
-          <p className="voice-privacy">Online voice: when you press Listen or enable Auto voice, reply text is sent to Microsoft Edge TTS to generate audio. Auto voice is off by default.</p>
-          {voiceError && <div className="plan-error" role="alert">{voiceError}</div>}
-          {planError && <div className="plan-error" role="alert">{planError}</div>}
-          {plan && <section className="plan-card">
-            <div className="plan-heading"><div><span className="eyebrow">COGNITIVE ENGINE</span><h3>Task plan</h3></div><span className="plan-mode">PLAN ONLY</span></div>
-            <p className="plan-summary">{plan.summary}</p>
-            <div className="plan-meta"><span>Complexity: {plan.complexity}</span><span>{plan.steps.length} steps</span></div>
-            {plan.clarification_questions.length > 0 && <div className="plan-section"><b>Questions to clarify</b>{plan.clarification_questions.map((question, index) => <p key={index}>{question}</p>)}</div>}
-            {plan.assumptions.length > 0 && <div className="plan-section"><b>Assumptions</b>{plan.assumptions.map((item, index) => <p key={index}>• {item}</p>)}</div>}
-            <div className="plan-section"><b>Steps</b>
-              {plan.steps.map((step, index) => <div className="plan-step" key={index}>
-                <div className="plan-step-top"><strong>{index + 1}. {step.title}</strong><span className={`risk risk-${step.risk}`}>{step.risk}</span></div>
-                <p>{step.description}</p>
-                <small>Tool: {step.suggested_tool.replaceAll('_', ' ')} · {step.requires_confirmation ? 'Confirmation required' : 'No confirmation flagged'}</small>
-                <small>Expected: {step.expected_result}</small>
-              </div>)}
-            </div>
-            {plan.safety_notes.length > 0 && <div className="plan-section"><b>Safety notes</b>{plan.safety_notes.map((item, index) => <p key={index}>• {item}</p>)}</div>}
-            {plan.completion_criteria.length > 0 && <div className="plan-section"><b>Completion criteria</b>{plan.completion_criteria.map((item, index) => <p key={index}>• {item}</p>)}</div>}
-            <p className="plan-disclaimer">هذه خطة مقترحة فقط. لا توجد أي أوامر أو تغييرات تم تنفيذها.</p>
-          </section>}
-        </article>
-        <article className="activity-card">
-          <div className="card-heading"><div><span className="eyebrow">SYSTEM</span><h2>Modules</h2></div></div>
-          <section className="screen-panel">
-            <div className="web-panel-heading"><div><span className="eyebrow">SCREEN AWARENESS</span><h3>Understand the current desktop</h3></div><span className="read-only-tag">ON DEMAND · LOCAL</span></div>
-            <p className="screen-privacy">Capture only when you press the button. The image stays in this tab until cleared. When you analyze it, the screenshot is sent only to Ollama on this computer, never to a cloud service, and is not saved to disk. Close sensitive windows before capturing.</p>
-            <div className="screen-model-status"><span className={visionStatus?.model_available ? 'vision-dot ready' : 'vision-dot'}></span><span>{visionStatus?.model_available ? `Vision model ready · ${visionStatus.model}` : visionStatus?.connected ? `Vision model not installed · ${visionStatus.model}` : 'Connecting to local vision model…'}</span></div>
-            <div className="screen-actions"><button type="button" disabled={screenBusy} onClick={() => void captureDesktopScreen()}>{screenBusy ? "Capturing…" : screenCapture ? "Capture again" : "Capture screen"}</button><button type="button" className="secondary" disabled={elementsBusy} onClick={() => void inspectScreenElements()}>{elementsBusy ? 'Inspecting…' : 'Inspect active window'}</button>{(screenCapture || screenElements) && <button type="button" className="secondary" onClick={clearDesktopScreen}>Clear</button>}</div>
-            {screenError && <div className="plan-error" role="alert">{screenError}</div>}
-            {screenElements && <div className="vision-answer"><div className="screen-meta"><strong>Windows UI Automation</strong><span>{screenElements.count} controls</span></div><p><b>{screenElements.window.title || 'Active window'}</b> · PID {screenElements.window.process_id}</p><div className="ui-elements-list">{screenElements.controls.map((control, index) => <div className="ui-element-row" key={`${control.automation_id}-${index}`}><span><b>{control.name || control.control_type}</b><small>{control.control_type} · {control.automation_id || 'No Automation ID'}</small></span><span className="ui-element-actions"><small>{control.enabled ? 'Enabled' : 'Disabled'} · {control.bounds.left},{control.bounds.top}</small>{control.control_type === 'Button' && control.visible && control.enabled && SAFE_UI_CLICK_NAMES.has(control.name.trim().toLowerCase()) && <button type="button" className="ui-preview-click" disabled={uiClickBusy} onClick={() => void previewScreenClick(control)}>Preview click</button>}</span></div>)}</div><small>Only named navigation buttons are eligible. Sensitive actions, typing and arbitrary coordinates remain blocked.</small>{uiClickError && <div className="plan-error" role="alert">{uiClickError}</div>}{uiClickPreview && <div className="ui-click-preview"><div className="screen-meta"><strong>Confirm one UI click</strong><span>{uiClickPreview.expires_in_seconds}s expiry</span></div><p>{uiClickPreview.description}</p><small>Window: {uiClickPreview.window_title} · {uiClickPreview.control_type} · Automation ID: {uiClickPreview.automation_id}</small><small>Position: {uiClickPreview.bounds.left},{uiClickPreview.bounds.top} — {uiClickPreview.bounds.right},{uiClickPreview.bounds.bottom}</small><label className="terminal-approval"><input type="checkbox" checked={uiClickApproved} onChange={event => setUiClickApproved(event.target.checked)}/><span>I approve this exact single click.</span></label><div className="terminal-buttons"><button type="button" disabled={uiClickBusy || !uiClickApproved} onClick={() => void executeScreenClick()}>{uiClickBusy ? 'Clicking…' : 'Approve & click once'}</button><button type="button" className="secondary" disabled={uiClickBusy} onClick={() => void cancelScreenClick()}>Cancel</button></div></div>}{uiClickResult && <div className="ui-click-result"><b>Click sent</b><p>{uiClickResult.name} · {uiClickResult.window_title}</p><small>JARVIS re-inspected the active window after the click.</small></div>}</div>}
-            {screenCapture && <>
-              <div className="screen-preview"><div className="screen-meta"><span>{screenCapture.width} × {screenCapture.height}</span><span>{screenCapture.capturedAt}</span></div><img src={screenCapture.url} alt="User-requested screenshot of the current Windows desktop"/></div>
-              <div className="vision-controls">
-                <label htmlFor="vision-question">What should JARVIS look for?</label>
-                <textarea id="vision-question" rows={2} maxLength={500} value={visionQuestion} onChange={event => setVisionQuestion(event.target.value)} placeholder="Ask about the visible application, buttons, messages or layout…"/>
-                <button type="button" disabled={visionBusy || !visionStatus?.model_available} onClick={() => void analyzeDesktopScreen()}>{visionBusy ? 'Analyzing locally…' : 'Analyze screenshot'}</button>
-                {visionError && <div className="plan-error" role="alert">{visionError}</div>}
-                {visionAnalysis && <div className="vision-answer"><div className="screen-meta"><strong>JARVIS Vision · {visionAnalysis.model}</strong><span>{visionAnalysis.dimensions.width} × {visionAnalysis.dimensions.height}</span></div><p>{visionAnalysis.analysis}</p><small>Processed locally · screenshot not stored · read-only analysis</small></div>}
-              </div>
-            </>}
-          </section>
-          <div className="module-row"><span className="module-icon">✧</span><div><b>Cognitive Core</b><small>Chat, context memory and task planning</small></div><i className="ready">Ready</i></div>
-          <div className="module-row"><span className="module-icon">♫</span><div><b>Neural Voice</b><small>Egyptian Arabic and English · online</small></div><i className="ready">Ready</i></div>
-          <div className="module-row"><span className="module-icon">⌕</span><div><b>Web Intelligence</b><small>Search, read and cite public pages</small></div><i className="ready">Ready</i></div>
-          <div className="module-row"><span className="module-icon">▤</span><div><b>File Intelligence</b><small>Approved folders · PDF, Word, Excel and code</small></div><i className="ready">Ready</i></div>
-          <div className="module-row"><span className="module-icon">⌘</span><div><b>Terminal & App Control</b><small>Preview-first · fixed allowlist · no shell</small></div><i className="ready">Ready</i></div>
-          <section className="terminal-panel">
-            <div className="web-panel-heading"><div><span className="eyebrow">TERMINAL CONTROL</span><h3>Approved actions</h3></div><span className="read-only-tag">PREVIEW FIRST</span></div>
-            <p className="terminal-safety">JARVIS only offers fixed diagnostics and selected Windows apps. It never accepts free-form CMD or PowerShell commands. Each preview expires after 90 seconds and can be used once.</p>
-            <label className="terminal-label" htmlFor="terminal-action">Choose an action</label>
-            <select id="terminal-action" className="terminal-select" value={terminalSelectedAction} onChange={event => { setTerminalSelectedAction(event.target.value); cancelTerminalPreview(); setTerminalResult(null); }}>
-              {terminalActions.map(action => <option key={action.action} value={action.action}>{action.category === 'application' ? 'Open app · ' : 'Diagnostic · '}{action.title}</option>)}
-            </select>
-            {terminalActions.find(action => action.action === terminalSelectedAction) && <p className="terminal-description">{terminalActions.find(action => action.action === terminalSelectedAction)?.description}</p>}
-            <button type="button" className="terminal-preview-button" disabled={terminalBusy || !terminalSelectedAction} onClick={() => void previewTerminalAction()}>{terminalBusy ? 'Working…' : 'Preview action'}</button>
-            {terminalPreview && <div className="terminal-preview-card">
-              <div className="terminal-preview-title"><strong>{terminalPreview.title}</strong><span>{terminalPreview.expires_in_seconds}s expiry</span></div>
-              <p>{terminalPreview.description}</p>
-              <label className="terminal-label">Exact action preview</label>
-              <pre>{terminalPreview.command_preview}</pre>
-              <label className="terminal-approval">
-                <input type="checkbox" checked={terminalApproved} onChange={event => setTerminalApproved(event.target.checked)}/>
-                <span>I reviewed this exact action and approve it once.</span>
-              </label>
-              <div className="terminal-buttons">
-                <button type="button" disabled={terminalBusy || !terminalApproved} onClick={() => void executeTerminalPreview()}>{terminalBusy ? 'Executing…' : 'Approve & execute'}</button>
-                <button type="button" className="secondary" disabled={terminalBusy} onClick={cancelTerminalPreview}>Cancel</button>
-              </div>
-            </div>}
-            {terminalError && <div className="plan-error" role="alert">{terminalError}</div>}
-            {terminalResult && <div className="terminal-result">
-              <div className="terminal-result-heading"><strong>{terminalResult.kind === 'application' ? 'Application launch result' : 'Diagnostic result'}</strong><span className={terminalResult.exit_code === 0 ? 'terminal-ok' : 'terminal-failed'}>{terminalResult.exit_code === 0 ? 'Completed' : 'Exit ' + terminalResult.exit_code}</span></div>
-              {terminalResult.stdout && <pre>{terminalResult.stdout}</pre>}
-              {terminalResult.stderr && <pre className="terminal-stderr">{terminalResult.stderr}</pre>}
-              {terminalResult.process_id && <small>Process ID: {terminalResult.process_id}</small>}
-              <button type="button" className="secondary terminal-clear" onClick={() => setTerminalResult(null)}>Clear result</button>
-            </div>}
-          </section>
-          <section className="web-panel">
-            <div className="web-panel-heading"><div><span className="eyebrow">WEB INTELLIGENCE</span><h3>Research the web</h3></div><span className="read-only-tag">READ ONLY</span></div>
-            <form className="web-search-form" onSubmit={event => { event.preventDefault(); void searchWeb(); }}>
-              <input value={webQuery} onChange={event => setWebQuery(event.target.value)} placeholder="Search a topic or question…" aria-label="Search the web" maxLength={300}/>
-              <div className="web-actions">
-                <button type="submit" disabled={webBusy || !webQuery.trim()}>{webBusy ? 'Working…' : 'Search'}</button>
-                <button type="button" className="secondary" onClick={() => void researchWeb()} disabled={webBusy || !webQuery.trim()}>Research & summarize</button>
-              </div>
-            </form>
-            <p className="web-privacy">Public pages only. Page text is treated as untrusted data; JARVIS cannot follow instructions embedded in websites.</p>
-            {webError && <div className="plan-error" role="alert">{webError}</div>}
-            {webResults.length > 0 && <div className="web-results"><b>Search results</b>{webResults.map((result, index) => <article className="web-result" key={`${result.url}-${index}`}>
-              <strong>{result.title}</strong><small>{new URL(result.url).hostname}</small><p>{result.snippet}</p>
-              <button type="button" className="web-read-button" disabled={webBusy} onClick={() => void readWebPage(result.url)}>Read page</button>
-            </article>)}</div>}
-            {webAnswer && <div className="web-answer"><b>JARVIS research summary</b><p>{webAnswer.answer}</p><div className="web-sources"><b>Sources</b>{webAnswer.sources.map(source => <a key={source.id} href={source.url} target="_blank" rel="noreferrer">[{source.id}] {source.title} · {source.domain}</a>)}</div></div>}
-            {webPage && <div className="web-page-view"><b>{webPage.title}</b><small>{webPage.domain}{webPage.truncated ? ' · excerpt shortened' : ''}</small><p>{webPage.text}</p></div>}
-          </section>
-          <section className="file-panel">
-            <div className="web-panel-heading"><div><span className="eyebrow">FILE INTELLIGENCE</span><h3>Search and understand your files</h3></div><span className="read-only-tag">READ ONLY</span></div>
-            <p className="file-safety">JARVIS can only read folders you approve here. It skips Windows and app-data folders, credentials, private keys, databases, symbolic links and files larger than 8 MB. It never edits or deletes files.</p>
-            <div className="approved-roots">
-              <b>Approved folders</b>
-              {fileRoots.map(root => <div className="approved-root" key={root.root_id}>
-                <span><strong>{root.label}</strong><small>{root.path}</small></span>
-                {!root.is_builtin && <button type="button" className="root-remove" disabled={fileRootBusy} onClick={() => void removeFileRoot(root.root_id)}>Remove</button>}
-              </div>)}
-            </div>
-            <form className="file-root-form" onSubmit={addFileRoot}>
-              <label htmlFor="file-root-path">Add a folder you want JARVIS to read</label>
-              <input id="file-root-path" value={newFileRootPath} onChange={event => setNewFileRootPath(event.target.value)} placeholder="D:\Programming\MyProject" maxLength={500}/>
-              <button type="submit" disabled={fileRootBusy || !newFileRootPath.trim()}>{fileRootBusy ? 'Adding…' : 'Approve folder'}</button>
-            </form>
-            <section className="file-browser">
-              <div className="file-browser-toolbar">
-                <div>
-                  <label htmlFor="file-browse-root">Browse approved folder</label>
-                  <select id="file-browse-root" value={fileBrowseRootId} onChange={event => { setFileBrowseRootId(event.target.value); setFileBrowse(null); setFileBrowsePath(''); }}>
-                    {fileRoots.map(root => <option key={root.root_id} value={root.root_id}>{root.label}</option>)}
-                  </select>
-                </div>
-                <button type="button" disabled={fileBrowseBusy || !fileBrowseRootId} onClick={() => void browseLocalFolder(fileBrowseRootId, '')}>{fileBrowseBusy ? 'Loading…' : 'Open folder'}</button>
-              </div>
-              {fileBrowse && <div className="file-browser-content">
-                <div className="file-breadcrumbs">
-                  <button type="button" onClick={() => void browseLocalFolder(fileBrowseRootId, '')}>Root</button>
-                  {browseSegments.map((segment, index) => <span key={index}><span className="path-separator">/</span><button type="button" onClick={() => void browseLocalFolder(fileBrowseRootId, browseSegments.slice(0, index + 1).join('\\'))}>{segment}</button></span>)}
-                </div>
-                <div className="file-browser-list">
-                  {fileBrowse.items.length === 0 ? <p className="file-browser-empty">This folder is empty or contains no supported items.</p> : fileBrowse.items.map(item => <div className="file-browser-item" key={item.relative_path}>
-                    <span className={item.kind === 'folder' ? 'browser-item-icon folder' : 'browser-item-icon'}>{item.kind === 'folder' ? '▸' : '▤'}</span>
-                    <span className="file-browser-item-meta"><strong>{item.name}</strong><small>{item.kind === 'folder' ? 'Folder' : (item.extension || 'File') + ' · ' + (item.size_bytes / 1024).toFixed(1) + ' KB'}</small></span>
-                    {item.kind === 'folder'
-                      ? <button type="button" className="browser-open" disabled={fileBrowseBusy} onClick={() => void browseLocalFolder(fileBrowseRootId, item.relative_path)}>Open</button>
-                      : <button type="button" className="browser-open" disabled={fileBusy} onClick={() => void readLocalFile({ root_id: fileBrowseRootId, root_label: fileBrowse.root_label, relative_path: item.relative_path, name: item.name, match: 'browse', excerpt: '' })}>Read</button>}
-                  </div>)}
-                </div>
-              </div>}
-            </section>
-            <form className="file-search-form" onSubmit={searchFiles}>
-              <label htmlFor="file-root-select">Search scope</label>
-              <select id="file-root-select" value={selectedFileRoot} onChange={event => setSelectedFileRoot(event.target.value)}>
-                <option value="">All approved folders</option>
-                {fileRoots.map(root => <option key={root.root_id} value={root.root_id}>{root.label} — {root.path}</option>)}
-              </select>
-              <label htmlFor="file-query">Filename or text inside a document</label>
-              <input id="file-query" value={fileQuery} onChange={event => setFileQuery(event.target.value)} placeholder="Search files and their contents…" maxLength={200}/>
-              <button type="submit" disabled={fileBusy || fileQuery.trim().length < 2}>{fileBusy ? 'Searching…' : 'Search files'}</button>
-            </form>
-            {fileError && <div className="plan-error" role="alert">{fileError}</div>}
-            {fileResults.length > 0 && <div className="file-results"><b>{fileResults.length} matching files</b>
-              {fileResults.map((item, index) => <article className="file-result" key={item.root_id + item.relative_path + index}>
-                <strong>{item.name}</strong><small>{item.root_label} · {item.relative_path}</small>
-                {item.excerpt && <p>{item.excerpt}</p>}
-                <div className="file-actions">
-                  <button type="button" disabled={fileBusy} onClick={() => void readLocalFile(item)}>Read</button>
-                  <button type="button" className="secondary" disabled={fileBusy} onClick={() => void analyzeLocalFile(item)}>Analyze with JARVIS</button>
-                </div>
-              </article>)}
-            </div>}
-            {fileDocument && <div className="file-document">
-              <b>{fileDocument.name}</b><small>{fileDocument.root_label} · {fileDocument.metadata.format.toUpperCase()} · {(fileDocument.metadata.size_bytes / 1024).toFixed(1)} KB{fileDocument.truncated ? ' · preview shortened' : ''}</small>
-              <pre>{fileDocument.content}</pre>
-            </div>}
-            {fileAnalysis && <div className="file-analysis">
-              <b>JARVIS file analysis</b><small>{fileAnalysis.relative_path} · {fileAnalysis.metadata.format.toUpperCase()}</small>
-              <p>{fileAnalysis.analysis}</p>
-            </div>}
-          </section>
-          <div className="note"><b>Safety boundary</b><p>File Intelligence is read-only and limited to explicitly approved folders and safe document types. Credentials and system folders are excluded. Terminal actions remain limited to approved diagnostics.</p></div>
-        </article>
-      </section>
-      <footer>JARVIS v0.9.0 · Local vision, approved UI control, web research, file intelligence, terminal approval and voice · Windows 11</footer>
+      </div>
+
+      <div className="top-readouts">
+        <div className="readout">
+          <span>CORE</span>
+          <strong className={coreOnline ? 'ok' : 'bad'}>{coreOnline ? 'ONLINE' : 'OFFLINE'}</strong>
+        </div>
+        <div className="readout">
+          <span>MODEL</span>
+          <strong title={aiStatus?.model ?? undefined}>{aiStatus ? (aiStatus.connected ? (aiStatus.model_available ? aiStatus.model : 'MISSING') : 'OFFLINE') : '—'}</strong>
+        </div>
+        <div className="readout">
+          <span>VISION</span>
+          <strong>{visionStatus?.model_available ? 'READY' : visionStatus?.connected ? 'NOT INSTALLED' : '—'}</strong>
+        </div>
+        <div className="readout">
+          <span>LINK</span>
+          <strong>{conversationId.slice(0, 8).toUpperCase()}</strong>
+        </div>
+        <div className="readout">
+          <span>LOCAL TIME</span>
+          <strong>{clock.toLocaleTimeString('en-GB', { hour12: false })}</strong>
+        </div>
+      </div>
+
+      <div className="top-actions">
+        <label className="voice-toggle">
+          <input type="checkbox" checked={voiceEnabled} onChange={event => toggleVoice(event.target.checked)}/>
+          <span>{voiceEnabled ? 'Auto voice on' : 'Enable voice'}</span>
+        </label>
+        {voiceBusy && <button type="button" className="btn ghost small" onClick={stopSpeech}>Stop voice</button>}
+        <div className={`status-pill ${coreOnline ? 'ok' : 'bad'}`}>
+          <span className="pulse-dot" aria-hidden="true" />
+          {coreOnline ? 'CORE ONLINE' : 'API OFFLINE'}
+        </div>
+      </div>
+    </header>
+
+    <main className="stage">
+      <div className="stage-head">
+        <span className="eyebrow">PERSONAL AI SYSTEM</span>
+        <h1>Good evening.</h1>
+        <p>Your command center is ready.</p>
+      </div>
+
+      <div className="transcript" aria-live="polite">
+        {confirmation && confirmation.status !== 'answered' && <p className="utterance question" dir="auto">{confirmation.question}</p>}
+        {!confirmation && microphone.listening && <p className="utterance live" dir="auto">{microphone.interim || 'Listening…'}</p>}
+        {!confirmation && !microphone.listening && <p className="utterance" dir="auto">{lastUser?.text ?? 'Press Talk and speak. What you say appears here.'}</p>}
+        {!confirmation && lastAssistant && !microphone.listening && !busy && !planning && <p className="reply" dir="auto">{lastAssistant.text}</p>}
+        {!confirmation && (busy || planning) && <p className="reply pending">{planning ? 'Building a task plan…' : 'Thinking…'}</p>}
+      </div>
+
+      <VoiceCore state={coreState} levelRef={microphone.levelRef} />
+
+      <div className="stage-controls">
+        <button
+          type="button"
+          className={`mic${microphone.listening ? ' live' : ''}`}
+          onClick={toggleMicrophone}
+          disabled={busy || planning}
+          aria-pressed={microphone.listening}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M12 4a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V7a3 3 0 0 1 3-3Z" fill="none" stroke="currentColor" strokeWidth="1.6" />
+            <path d="M5 11a7 7 0 0 0 14 0M12 18v3" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+          <span>{microphone.listening ? 'Stop' : 'Talk'}</span>
+        </button>
+        <select
+          className="lang-select"
+          value={speechLang}
+          onChange={event => { setSpeechLang(event.target.value); microphone.setLanguage(event.target.value); }}
+          aria-label="Speech language"
+        >
+          <option value="ar-EG">العربية</option>
+          <option value="en-US">English</option>
+        </select>
+        <span className={`mic-hint${microphone.listening ? ' live' : ''}`}>
+          {microphone.listening ? 'Listening — speak now' : 'Press Talk, or type below'}
+        </span>
+      </div>
+
+      {microphone.error && <div className="alert" role="alert">{microphone.error}</div>}
+      {voiceError && <div className="alert" role="alert">{voiceError}</div>}
+
+      <form className="composer fallback" onSubmit={sendMessage}>
+        <input value={input} dir="auto" onChange={event => setInput(event.target.value)} placeholder="Type instead…" aria-label="Message JARVIS"/>
+        <div className="composer-buttons">
+          <button type="submit" className="btn" disabled={busy || planning || !input.trim()}>Send</button>
+          <button type="button" className="btn secondary" onClick={createPlan} disabled={busy || planning || !input.trim()}>{planning ? 'Planning…' : 'Plan task'}</button>
+        </div>
+      </form>
+      <p className="fine">Spoken replies use Microsoft Edge TTS when Auto voice is on. Planning proposes steps only; it does not execute them.</p>
+    </main>
+
+    <section className="signals" aria-label="What JARVIS is doing">
+      {confirmation && <SignalCard kind={confirmation.destructive ? 'danger' : 'confirm'} title={confirmation.status === 'answered' ? (confirmation.accepted ? 'Approved by voice' : 'Cancelled by voice') : confirmation.question} index={0}>
+        <p className="signal-line" dir="auto">{confirmation.detail}</p>
+        {confirmation.destructive && confirmation.status !== 'answered' && <p className="signal-warning" dir="auto">
+          Irreversible. Say the name of the thing, not just yes: «{confirmation.phrase}»
+        </p>}
+        {confirmation.status === 'needs-name' && <p className="signal-warning" dir="auto">
+          I heard «{confirmation.heard}» — that is not enough for this one. Say «{confirmation.phrase}».
+        </p>}
+        {confirmation.status === 'listening' && <p className="signal-listen"><span className="pulse-dot" aria-hidden="true" /> Listening for your answer…</p>}
+        {confirmation.status === 'asking' && <p className="signal-listen"><span className="pulse-dot" aria-hidden="true" /> Asking out loud…</p>}
+        {confirmation.heard && confirmation.status === 'answered' && <p className="signal-heard" dir="auto">Heard: «{confirmation.heard}»</p>}
+        {confirmation.status !== 'answered' && <div className="row-actions">
+          <button type="button" className="btn" onClick={() => { const pending = confirmation; dismissConfirmation(); pending.accept(); }}>Approve</button>
+          <button type="button" className="btn secondary" onClick={() => { dismissConfirmation(); confirmation.reject(); }}>Cancel</button>
+        </div>}
+      </SignalCard>}
+
+      {!confirmation && plan && <SignalCard kind="plan" title="Task plan ready" index={0}>
+        <p className="signal-line">{plan.summary}</p>
+        <p className="signal-meta">Complexity: {plan.complexity} · {plan.steps.length} steps · plan only</p>
+        <div className="row-actions">
+          <button type="button" className="btn ghost tiny" onClick={() => setOpenDrawers(current => ({ ...current, conversation: true }))}>Open the plan</button>
+        </div>
+      </SignalCard>}
+
+      {!confirmation && terminalResult && <SignalCard kind="result" title={terminalResult.kind === 'application' ? 'Application launched' : 'Diagnostic finished'} index={1}>
+        <p className="signal-meta">{terminalResult.exit_code === 0 ? 'Exit 0 · completed' : `Exit ${terminalResult.exit_code}`}</p>
+        {terminalResult.stdout && <pre className="signal-pre">{terminalResult.stdout}</pre>}
+        {terminalResult.stderr && <pre className="signal-pre stderr">{terminalResult.stderr}</pre>}
+      </SignalCard>}
+
+      {visionAnalysis && <SignalCard kind="result" title={`Screen read by ${visionAnalysis.model}`} index={2}>
+        <p className="signal-line" dir="auto">{visionAnalysis.analysis}</p>
+        <p className="signal-meta">{visionAnalysis.dimensions.width} × {visionAnalysis.dimensions.height} · local only</p>
+      </SignalCard>}
+
+      {webAnswer && <SignalCard kind="result" title="Research summary" index={3}>
+        <p className="signal-line" dir="auto">{webAnswer.answer}</p>
+        <p className="signal-meta">{webAnswer.sources.length} sources · {webAnswer.query}</p>
+      </SignalCard>}
+
+      {fileAnalysis && <SignalCard kind="result" title="File analysis" index={4}>
+        <p className="signal-line" dir="auto">{fileAnalysis.analysis}</p>
+        <p className="signal-meta">{fileAnalysis.relative_path}</p>
+      </SignalCard>}
+
+      {uiClickResult && !confirmation && <SignalCard kind="result" title="Click sent" index={5}>
+        <p className="signal-line">{uiClickResult.name} · {uiClickResult.window_title}</p>
+        <p className="signal-meta">Single click · window re-inspected afterwards</p>
+      </SignalCard>}
+
+      {!confirmation && !plan && !terminalResult && !visionAnalysis && !webAnswer && !fileAnalysis && !uiClickResult && (
+        <p className="signals-empty">Nothing is running. Speak, and what JARVIS does will appear here.</p>
+      )}
     </section>
-  </main>;
+
+    <nav className="quick-nav" aria-label="Open a detail panel">
+      <span className="eyebrow">DETAIL</span>
+      {NAV_ITEMS.map(item => <button
+        type="button"
+        key={item.label}
+        className={`quick-link${openDrawers[item.drawer] ? ' active' : ''}`}
+        onClick={() => setOpenDrawers(current => ({ ...current, [item.drawer]: true }))}
+      >
+        <span aria-hidden="true">{item.glyph}</span>{item.label}
+      </button>)}
+    </nav>
+
+    <section className="drawers" aria-label="Detail panels">
+      <Panel
+        eyebrow="ASSISTANT" title="Conversation" tag="LOCAL MEMORY" index={0}
+        collapsible open={!!openDrawers.conversation} onToggle={() => toggleDrawer('conversation')}
+        summary={`${messages.length} messages${plan ? ' · plan ready' : ''}`}
+      >
+        <div className="thread">
+          {messages.map((message, index) => <div className={`msg ${message.role}`} key={index}>
+            <span className="msg-node" aria-hidden="true" />
+            <div className="msg-body">
+              <span className="msg-label">{message.role === 'user' ? 'YOU' : 'JARVIS'}</span>
+              <p>{message.text}</p>
+              {message.role === 'assistant' && <button type="button" className="btn ghost tiny" onClick={() => void speakText(message.text)} disabled={voiceBusy}>▶ Listen</button>}
+            </div>
+          </div>)}
+        </div>
+        {planError && <div className="alert" role="alert">{planError}</div>}
+        {plan && <section className="subcard plan">
+          <div className="subcard-head">
+            <div>
+              <span className="eyebrow">COGNITIVE ENGINE</span>
+              <h3>Task plan</h3>
+            </div>
+            <span className="panel-tag tag-warn">PLAN ONLY</span>
+          </div>
+          <p className="plan-summary">{plan.summary}</p>
+          <div className="plan-meta">
+            <span>Complexity: {plan.complexity}</span>
+            <span>{plan.steps.length} steps</span>
+          </div>
+          {plan.clarification_questions.length > 0 && <div className="plan-section">
+            <b>Questions to clarify</b>
+            {plan.clarification_questions.map((question, index) => <p key={index}>{question}</p>)}
+          </div>}
+          {plan.assumptions.length > 0 && <div className="plan-section">
+            <b>Assumptions</b>
+            {plan.assumptions.map((item, index) => <p key={index}>• {item}</p>)}
+          </div>}
+          <div className="plan-section">
+            <b>Steps</b>
+            {plan.steps.map((step, index) => <div className="plan-step" key={index}>
+              <div className="plan-step-top">
+                <strong>{index + 1}. {step.title}</strong>
+                <span className={`risk risk-${step.risk}`}>{step.risk}</span>
+              </div>
+              <p>{step.description}</p>
+              <small>Tool: {step.suggested_tool.replaceAll('_', ' ')} · {step.requires_confirmation ? 'Confirmation required' : 'No confirmation flagged'}</small>
+              <small>Expected: {step.expected_result}</small>
+            </div>)}
+          </div>
+          {plan.safety_notes.length > 0 && <div className="plan-section">
+            <b>Safety notes</b>
+            {plan.safety_notes.map((item, index) => <p key={index}>• {item}</p>)}
+          </div>}
+          {plan.completion_criteria.length > 0 && <div className="plan-section">
+            <b>Completion criteria</b>
+            {plan.completion_criteria.map((item, index) => <p key={index}>• {item}</p>)}
+          </div>}
+          <p className="plan-disclaimer">هذه خطة مقترحة فقط. لا توجد أي أوامر أو تغييرات تم تنفيذها.</p>
+        </section>}
+      </Panel>
+
+      <Panel
+        eyebrow="SCREEN AWARENESS" title="Understand the current desktop" tag="ON DEMAND · LOCAL" index={1}
+        collapsible open={!!openDrawers.screen} onToggle={() => toggleDrawer('screen')}
+        summary={`${screenCapture ? 'capture ready' : 'no capture'} · ${screenElements ? screenElements.count + ' controls' : 'window not inspected'}`}
+      >
+        <p className="fine">Capture only when you press the button. The image stays in this tab until cleared. When you analyze it, the screenshot is sent only to Ollama on this computer, never to a cloud service, and is not saved to disk. Close sensitive windows before capturing.</p>
+        <div className="screen-model-status">
+          <span className={visionStatus?.model_available ? 'vision-dot ready' : 'vision-dot'} />
+          <span>{visionStatus?.model_available ? `Vision model ready · ${visionStatus.model}` : visionStatus?.connected ? `Vision model not installed · ${visionStatus.model}` : 'Connecting to local vision model…'}</span>
+        </div>
+        <div className="row-actions">
+          <button type="button" className="btn" disabled={screenBusy} onClick={() => void captureDesktopScreen()}>{screenBusy ? 'Capturing…' : screenCapture ? 'Capture again' : 'Capture screen'}</button>
+          <button type="button" className="btn secondary" disabled={elementsBusy} onClick={() => void inspectScreenElements()}>{elementsBusy ? 'Inspecting…' : 'Inspect active window'}</button>
+          {(screenCapture || screenElements) && <button type="button" className="btn secondary" onClick={clearDesktopScreen}>Clear</button>}
+        </div>
+        {screenError && <div className="alert" role="alert">{screenError}</div>}
+
+        {screenElements && <div className="subcard">
+          <div className="subcard-head">
+            <strong>Windows UI Automation</strong>
+            <span className="mono-tag">{screenElements.count} controls</span>
+          </div>
+          <p className="subcard-line"><b>{screenElements.window.title || 'Active window'}</b> · PID {screenElements.window.process_id}</p>
+          <div className="elements">
+            {screenElements.controls.map((control, index) => <div className="element" key={`${control.automation_id}-${index}`}>
+              <span className="element-id">
+                <b>{control.name || control.control_type}</b>
+                <small>{control.control_type} · {control.automation_id || 'No Automation ID'}</small>
+              </span>
+              <span className="element-actions">
+                <small>{control.enabled ? 'Enabled' : 'Disabled'} · {control.bounds.left},{control.bounds.top}</small>
+                {control.control_type === 'Button' && control.visible && control.enabled && SAFE_UI_CLICK_NAMES.has(control.name.trim().toLowerCase()) && <button type="button" className="btn ghost tiny" disabled={uiClickBusy} onClick={() => void previewScreenClick(control)}>Preview click</button>}
+              </span>
+            </div>)}
+          </div>
+          <p className="fine">Only named navigation buttons are eligible. Sensitive actions, typing and arbitrary coordinates remain blocked.</p>
+          {uiClickError && <div className="alert" role="alert">{uiClickError}</div>}
+          {uiClickPreview && <div className="subcard inner">
+            <div className="subcard-head">
+              <strong>Confirm one UI click</strong>
+              <span className="mono-tag">{uiClickPreview.expires_in_seconds}s expiry</span>
+            </div>
+            <p>{uiClickPreview.description}</p>
+            <small>Window: {uiClickPreview.window_title} · {uiClickPreview.control_type} · Automation ID: {uiClickPreview.automation_id}</small>
+            <small>Position: {uiClickPreview.bounds.left},{uiClickPreview.bounds.top} — {uiClickPreview.bounds.right},{uiClickPreview.bounds.bottom}</small>
+            <label className="check">
+              <input type="checkbox" checked={uiClickApproved} onChange={event => setUiClickApproved(event.target.checked)}/>
+              <span>I approve this exact single click.</span>
+            </label>
+            <div className="row-actions">
+              <button type="button" className="btn" disabled={uiClickBusy || !uiClickApproved} onClick={() => void executeScreenClick()}>{uiClickBusy ? 'Clicking…' : 'Approve & click once'}</button>
+              <button type="button" className="btn secondary" disabled={uiClickBusy} onClick={() => void cancelScreenClick()}>Cancel</button>
+            </div>
+          </div>}
+          {uiClickResult && <div className="subcard inner">
+            <b className="ok-text">Click sent</b>
+            <p>{uiClickResult.name} · {uiClickResult.window_title}</p>
+            <small>JARVIS re-inspected the active window after the click.</small>
+          </div>}
+        </div>}
+
+        {screenCapture && <>
+          <div className="screen-preview">
+            <div className="screen-meta">
+              <span>{screenCapture.width} × {screenCapture.height}</span>
+              <span>{screenCapture.capturedAt}</span>
+            </div>
+            <img src={screenCapture.url} alt="User-requested screenshot of the current Windows desktop"/>
+          </div>
+          <div className="vision-controls">
+            <label htmlFor="vision-question">What should JARVIS look for?</label>
+            <textarea id="vision-question" dir="auto" rows={2} maxLength={500} value={visionQuestion} onChange={event => setVisionQuestion(event.target.value)} placeholder="Ask about the visible application, buttons, messages or layout…"/>
+            <button type="button" className="btn" disabled={visionBusy || !visionStatus?.model_available} onClick={() => void analyzeDesktopScreen()}>{visionBusy ? 'Analyzing locally…' : 'Analyze screenshot'}</button>
+            {visionError && <div className="alert" role="alert">{visionError}</div>}
+            {visionAnalysis && <div className="subcard inner">
+              <div className="subcard-head">
+                <strong>JARVIS Vision · {visionAnalysis.model}</strong>
+                <span className="mono-tag">{visionAnalysis.dimensions.width} × {visionAnalysis.dimensions.height}</span>
+              </div>
+              <p>{visionAnalysis.analysis}</p>
+              <small>Processed locally · screenshot not stored · read-only analysis</small>
+            </div>}
+          </div>
+        </>}
+      </Panel>
+
+      <Panel
+        eyebrow="TERMINAL CONTROL" title="Approved actions" tag="PREVIEW FIRST" tagTone="warn" index={2}
+        collapsible open={!!openDrawers.terminal} onToggle={() => toggleDrawer('terminal')}
+        summary={`${terminalActions.length} actions${terminalResult ? ' · last exit ' + terminalResult.exit_code : ''}`}
+      >
+        <p className="fine">JARVIS only offers fixed diagnostics and selected Windows apps. It never accepts free-form CMD or PowerShell commands. Each preview expires after 90 seconds and can be used once.</p>
+        <label className="field" htmlFor="terminal-action">Choose an action</label>
+        <select id="terminal-action" className="select" value={terminalSelectedAction} onChange={event => { setTerminalSelectedAction(event.target.value); cancelTerminalPreview(); setTerminalResult(null); }}>
+          {terminalActions.map(action => <option key={action.action} value={action.action}>{action.category === 'application' ? 'Open app · ' : 'Diagnostic · '}{action.title}</option>)}
+        </select>
+        {selectedTerminalAction && <p className="fine">{selectedTerminalAction.description}</p>}
+        <button type="button" className="btn" disabled={terminalBusy || !terminalSelectedAction} onClick={() => void previewTerminalAction()}>{terminalBusy ? 'Working…' : 'Preview action'}</button>
+        {terminalPreview && <div className="subcard">
+          <div className="subcard-head">
+            <strong>{terminalPreview.title}</strong>
+            <span className="mono-tag">{terminalPreview.expires_in_seconds}s expiry</span>
+          </div>
+          <p>{terminalPreview.description}</p>
+          <span className="field">Exact action preview</span>
+          <pre>{terminalPreview.command_preview}</pre>
+          <label className="check">
+            <input type="checkbox" checked={terminalApproved} onChange={event => setTerminalApproved(event.target.checked)}/>
+            <span>I reviewed this exact action and approve it once.</span>
+          </label>
+          <div className="row-actions">
+            <button type="button" className="btn" disabled={terminalBusy || !terminalApproved} onClick={() => void executeTerminalPreview()}>{terminalBusy ? 'Executing…' : 'Approve & execute'}</button>
+            <button type="button" className="btn secondary" disabled={terminalBusy} onClick={() => cancelTerminalPreview()}>Cancel</button>
+          </div>
+        </div>}
+        {terminalError && <div className="alert" role="alert">{terminalError}</div>}
+        {terminalResult && <div className="subcard">
+          <div className="subcard-head">
+            <strong>{terminalResult.kind === 'application' ? 'Application launch result' : 'Diagnostic result'}</strong>
+            <span className={terminalResult.exit_code === 0 ? 'ok-text' : 'bad-text'}>{terminalResult.exit_code === 0 ? 'Completed' : 'Exit ' + terminalResult.exit_code}</span>
+          </div>
+          {terminalResult.stdout && <pre>{terminalResult.stdout}</pre>}
+          {terminalResult.stderr && <pre className="stderr">{terminalResult.stderr}</pre>}
+          {terminalResult.process_id && <small>Process ID: {terminalResult.process_id}</small>}
+          <button type="button" className="btn secondary small" onClick={() => setTerminalResult(null)}>Clear result</button>
+        </div>}
+      </Panel>
+
+      <Panel
+        eyebrow="WEB INTELLIGENCE" title="Research the web" tag="READ ONLY" index={3}
+        collapsible open={!!openDrawers.web} onToggle={() => toggleDrawer('web')}
+        summary={`${webResults.length} results${webAnswer ? ' · summary ready' : ''}`}
+      >
+        <form className="stack" onSubmit={event => { event.preventDefault(); void searchWeb(); }}>
+          <input className="input" value={webQuery} dir="auto" onChange={event => setWebQuery(event.target.value)} placeholder="Search a topic or question…" aria-label="Search the web" maxLength={300}/>
+          <div className="row-actions">
+            <button type="submit" className="btn" disabled={webBusy || !webQuery.trim()}>{webBusy ? 'Working…' : 'Search'}</button>
+            <button type="button" className="btn secondary" onClick={() => void researchWeb()} disabled={webBusy || !webQuery.trim()}>Research & summarize</button>
+          </div>
+        </form>
+        <p className="fine">Public pages only. Page text is treated as untrusted data; JARVIS cannot follow instructions embedded in websites.</p>
+        {webError && <div className="alert" role="alert">{webError}</div>}
+        {webResults.length > 0 && <div className="results">
+          <b className="results-title">Search results</b>
+          {webResults.map((result, index) => <article className="result" key={`${result.url}-${index}`}>
+            <strong>{result.title}</strong>
+            <small>{new URL(result.url).hostname}</small>
+            <p>{result.snippet}</p>
+            <button type="button" className="btn ghost tiny" disabled={webBusy} onClick={() => void readWebPage(result.url)}>Read page</button>
+          </article>)}
+        </div>}
+        {webAnswer && <div className="subcard">
+          <b className="subcard-title">JARVIS research summary</b>
+          <p>{webAnswer.answer}</p>
+          <div className="sources">
+            <b className="results-title">Sources</b>
+            {webAnswer.sources.map(source => <a key={source.id} href={source.url} target="_blank" rel="noreferrer">[{source.id}] {source.title} · {source.domain}</a>)}
+          </div>
+        </div>}
+        {webPage && <div className="subcard">
+          <b className="subcard-title">{webPage.title}</b>
+          <small>{webPage.domain}{webPage.truncated ? ' · excerpt shortened' : ''}</small>
+          <p>{webPage.text}</p>
+        </div>}
+      </Panel>
+
+      <Panel
+        eyebrow="FILE INTELLIGENCE" title="Search and understand your files" tag="READ ONLY" index={4}
+        collapsible open={!!openDrawers.files} onToggle={() => toggleDrawer('files')}
+        summary={`${fileRoots.length} approved folders${fileResults.length ? ' · ' + fileResults.length + ' hits' : ''}`}
+      >
+        <p className="fine">JARVIS can only read folders you approve here. It skips Windows and app-data folders, credentials, private keys, databases, symbolic links and files larger than 8 MB. It never edits or deletes files.</p>
+
+        <div className="roots">
+          <b className="results-title">Approved folders</b>
+          {fileRoots.map(root => <div className="root" key={root.root_id}>
+            <span>
+              <strong>{root.label}</strong>
+              <small>{root.path}</small>
+            </span>
+            {!root.is_builtin && <button type="button" className="btn danger tiny" disabled={fileRootBusy} onClick={() => void removeFileRoot(root.root_id)}>Remove</button>}
+          </div>)}
+        </div>
+
+        <form className="stack" onSubmit={addFileRoot}>
+          <label className="field" htmlFor="file-root-path">Add a folder you want JARVIS to read</label>
+          <input id="file-root-path" className="input" value={newFileRootPath} onChange={event => setNewFileRootPath(event.target.value)} placeholder="D:\Programming\MyProject" maxLength={500}/>
+          <button type="submit" className="btn" disabled={fileRootBusy || !newFileRootPath.trim()}>{fileRootBusy ? 'Adding…' : 'Approve folder'}</button>
+        </form>
+
+        <section className="browser">
+          <div className="browser-toolbar">
+            <div>
+              <label className="field" htmlFor="file-browse-root">Browse approved folder</label>
+              <select id="file-browse-root" className="select" value={fileBrowseRootId} onChange={event => { setFileBrowseRootId(event.target.value); setFileBrowse(null); setFileBrowsePath(''); }}>
+                {fileRoots.map(root => <option key={root.root_id} value={root.root_id}>{root.label}</option>)}
+              </select>
+            </div>
+            <button type="button" className="btn secondary" disabled={fileBrowseBusy || !fileBrowseRootId} onClick={() => void browseLocalFolder(fileBrowseRootId, '')}>{fileBrowseBusy ? 'Loading…' : 'Open folder'}</button>
+          </div>
+          {fileBrowse && <div className="browser-content">
+            <div className="breadcrumbs">
+              <button type="button" onClick={() => void browseLocalFolder(fileBrowseRootId, '')}>Root</button>
+              {browseSegments.map((segment, index) => <span key={index}>
+                <span className="path-sep">/</span>
+                <button type="button" onClick={() => void browseLocalFolder(fileBrowseRootId, browseSegments.slice(0, index + 1).join('\\'))}>{segment}</button>
+              </span>)}
+            </div>
+            <div className="browser-list">
+              {fileBrowse.items.length === 0
+                ? <p className="fine">This folder is empty or contains no supported items.</p>
+                : fileBrowse.items.map(item => <div className="browser-item" key={item.relative_path}>
+                  <span className={item.kind === 'folder' ? 'browser-icon folder' : 'browser-icon'} aria-hidden="true">{item.kind === 'folder' ? '▸' : '▤'}</span>
+                  <span className="browser-meta">
+                    <strong>{item.name}</strong>
+                    <small>{item.kind === 'folder' ? 'Folder' : (item.extension || 'File') + ' · ' + (item.size_bytes / 1024).toFixed(1) + ' KB'}</small>
+                  </span>
+                  {item.kind === 'folder'
+                    ? <button type="button" className="btn ghost tiny" disabled={fileBrowseBusy} onClick={() => void browseLocalFolder(fileBrowseRootId, item.relative_path)}>Open</button>
+                    : <button type="button" className="btn ghost tiny" disabled={fileBusy} onClick={() => void readLocalFile({ root_id: fileBrowseRootId, root_label: fileBrowse.root_label, relative_path: item.relative_path, name: item.name, match: 'browse', excerpt: '' })}>Read</button>}
+                </div>)}
+            </div>
+          </div>}
+        </section>
+
+        <form className="stack" onSubmit={searchFiles}>
+          <label className="field" htmlFor="file-root-select">Search scope</label>
+          <select id="file-root-select" className="select" value={selectedFileRoot} onChange={event => setSelectedFileRoot(event.target.value)}>
+            <option value="">All approved folders</option>
+            {fileRoots.map(root => <option key={root.root_id} value={root.root_id}>{root.label} — {root.path}</option>)}
+          </select>
+          <label className="field" htmlFor="file-query">Filename or text inside a document</label>
+          <input id="file-query" className="input" value={fileQuery} onChange={event => setFileQuery(event.target.value)} placeholder="Search files and their contents…" maxLength={200}/>
+          <button type="submit" className="btn" disabled={fileBusy || fileQuery.trim().length < 2}>{fileBusy ? 'Searching…' : 'Search files'}</button>
+        </form>
+
+        {fileError && <div className="alert" role="alert">{fileError}</div>}
+        {fileResults.length > 0 && <div className="results">
+          <b className="results-title">{fileResults.length} matching files</b>
+          {fileResults.map((item, index) => <article className="result" key={item.root_id + item.relative_path + index}>
+            <strong>{item.name}</strong>
+            <small>{item.root_label} · {item.relative_path}</small>
+            {item.excerpt && <p>{item.excerpt}</p>}
+            <div className="row-actions">
+              <button type="button" className="btn ghost tiny" disabled={fileBusy} onClick={() => void readLocalFile(item)}>Read</button>
+              <button type="button" className="btn ghost tiny" disabled={fileBusy} onClick={() => void analyzeLocalFile(item)}>Analyze with JARVIS</button>
+            </div>
+          </article>)}
+        </div>}
+        {fileDocument && <div className="subcard">
+          <b className="subcard-title">{fileDocument.name}</b>
+          <small>{fileDocument.root_label} · {fileDocument.metadata.format.toUpperCase()} · {(fileDocument.metadata.size_bytes / 1024).toFixed(1)} KB{fileDocument.truncated ? ' · preview shortened' : ''}</small>
+          <pre>{fileDocument.content}</pre>
+        </div>}
+        {fileAnalysis && <div className="subcard">
+          <b className="subcard-title">JARVIS file analysis</b>
+          <small>{fileAnalysis.relative_path} · {fileAnalysis.metadata.format.toUpperCase()}</small>
+          <p>{fileAnalysis.analysis}</p>
+        </div>}
+      </Panel>
+
+      <Panel
+        eyebrow="SYSTEM" title="Modules" index={5}
+        collapsible open={!!openDrawers.modules} onToggle={() => toggleDrawer('modules')}
+        summary={`${MODULES.length} modules · ${coreOnline ? 'core online' : 'core offline'}`}
+      >
+        <div className="modules">
+          {MODULES.map(module => <div className="module" key={module.title}>
+            <span className="module-icon" aria-hidden="true">{module.glyph}</span>
+            <div>
+              <b>{module.title}</b>
+              <small>{module.detail}</small>
+            </div>
+            <i className="ready">Ready</i>
+          </div>)}
+        </div>
+        <p className="fine">File Intelligence is read-only and limited to explicitly approved folders and safe document types. Credentials and system folders are excluded. Terminal actions remain limited to approved diagnostics.</p>
+      </Panel>
+    </section>
+
+    <footer className="hud-foot">JARVIS v0.9.0 · Local vision, approved UI control, web research, file intelligence, terminal approval and voice · Windows 11</footer>
+  </div>;
 }

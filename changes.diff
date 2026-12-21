@@ -1,0 +1,2004 @@
+diff --git a/README.md b/README.md
+index 1cc4202..854f744 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ > **Project roadmap and implementation record (Arabic):** [PROJECT_MASTER_PLAN_AR.md](PROJECT_MASTER_PLAN_AR.md) — architecture, completed phases, safety boundaries, verification, and next steps.
+ 
+-A local-first bilingual Windows desktop assistant with local Ollama chat, conversation memory, plan-only planning, optional neural voice, read-only public web research, approved-folder file intelligence, and preview-first terminal/application actions.
++A local-first bilingual Windows desktop assistant with local Ollama chat, conversation memory, plan-only planning, optional neural voice, read-only public web research, approved-folder file intelligence, opening installed apps by name, and preview-first terminal/application actions.
+ 
+ ## Requirements
+ 
+@@ -39,7 +39,7 @@ Open http://127.0.0.1:5173.
+ - `POST /api/screen/click/execute` — perform the exact click after explicit confirmation.
+ - `POST /api/screen/click/cancel` — invalidate an unconsumed click preview.
+ - `GET /api/ai/status` — Ollama connectivity and installed models.
+-- `POST /api/chat` — local bilingual chat with persistent conversation memory.
++- `POST /api/chat` — local bilingual chat with persistent conversation memory. The reply is two or three sentences, and when the request maps to a tool it also returns one structured `tool_request` plus the `action` that was actually taken (`executed` is true only after a real launch).
+ - `POST /api/planner/plan` — validated plan-only task planning.
+ - `POST /api/voice/speak` — optional online neural speech.
+ - `POST /api/web/search`, `/api/web/read`, `/api/web/research` — read-only public web search, page extraction, and cited research.
+@@ -50,6 +50,10 @@ Open http://127.0.0.1:5173.
+ - `POST /api/terminal/execute` — execute one preview after explicit confirmation.
+ - `POST /api/terminal/cancel` — invalidate a pending preview immediately.
+ - `POST /api/terminal/run` — disabled legacy route; returns HTTP 410.
++- `GET /api/apps/list` — installed apps JARVIS can open (name, stable id, source); no paths.
++- `POST /api/apps/open` — match an app name (Arabic or English, partial, aliases) and return a confirmation preview; ambiguous names return the candidates instead of guessing.
++- `POST /api/apps/confirm` — open one preview after explicit confirmation.
++- `POST /api/apps/cancel` — invalidate a pending app preview immediately.
+ - `GET /api/memory/history` — local conversation history.
+ 
+ ## Screen awareness, local vision, and UI inspection
+@@ -84,6 +88,20 @@ Current actions are fixed and do not accept user-supplied command text or argume
+ 
+ No arbitrary CMD/PowerShell execution, elevated/admin command, file deletion, registry editing, network configuration, or shutdown/restart actions are available. All subprocess calls use argument arrays and `shell=False`. The browser action always opens the fixed local JARVIS URL; users cannot pass an arbitrary URL through the terminal API.
+ 
++## Opening apps by name
++
++JARVIS indexes the per-user Start Menu (`%APPDATA%\Microsoft\Windows\Start Menu\Programs`) and the all-users Start Menu (`%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs`) on startup, and adds a small built-in map of common apps to their executables or Store app identifiers (WhatsApp, Telegram, Chrome, Edge, VS Code, Notepad, Calculator, Paint, File Explorer, Word, Excel, PowerPoint, Spotify, Windows Terminal, Settings).
++
++Matching is tolerant: case-insensitive, Arabic or English, diacritics and tatweel ignored, `أ/إ/آ` folded to `ا`, `ى` to `ي`, `ة` to `ه`, a leading `ال` ignored, filler words (`افتح`, `شغل`, `open`, `please`) dropped, partial names accepted. `واتساب`, `الواتساب`, `وَاتْسَاب` and `whatsapp` all reach the same app. If several apps match, the candidates come back for the user to pick instead of a guess.
++
++Opening is a two-step action like the terminal actions: the preview returns a token, the user confirms, and the token is spent once and expires after 60 seconds. The confirmation can be a click on the preview card or a spoken/typed answer in chat: after JARVIS asks, `أيوه`, `تمام` or `yes` opens the app and `لا`, `بلاش` or `no` cancels it. A different request in the meantime replaces the waiting question.
++
++What can never be launched:
++
++- anything that is not an indexed Start Menu `.lnk` inside those two folders;
++- anything that is not one of the built-in map's executable paths or Store app identifiers;
++- arbitrary paths, command arguments, URLs, or shell commands. There is no shell: shortcuts and Store apps go through the Windows shell open verb, executables through `subprocess.Popen([path], shell=False)`.
++
+ ## File intelligence safety
+ 
+ - File reading is limited to the built-in workspace and folders explicitly approved by the user.
+@@ -112,7 +130,7 @@ cd frontend
+ npm run build
+ ```
+ 
+-Tests cover conversation memory, planning, permission checks, terminal preview/approval/expiry/single-use behavior, file-root boundaries and document parsing, public web URL safety, local vision image validation, and UI click allowlists, preview binding, cancellation, expiry, and single-use confirmation.
++Tests cover conversation memory, planning, permission checks, app-name matching (Arabic, English, partial, ambiguous), app preview expiry and single use, launch-target validation, the chat system prompt and structured tool requests, terminal preview/approval/expiry/single-use behavior, file-root boundaries and document parsing, public web URL safety, local vision image validation, and UI click allowlists, preview binding, cancellation, expiry, and single-use confirmation.
+ 
+ ## Current environment notes
+ 
+diff --git a/backend/jarvis/api/schemas.py b/backend/jarvis/api/schemas.py
+index 863da68..31cf796 100644
+--- a/backend/jarvis/api/schemas.py
++++ b/backend/jarvis/api/schemas.py
+@@ -101,3 +101,16 @@ class TerminalExecuteRequest(BaseModel):
+ 
+ class TerminalCancelRequest(BaseModel):
+     preview_id: str = Field(min_length=20, max_length=100)
++
++
++class AppOpenRequest(BaseModel):
++    name: str = Field(min_length=1, max_length=80)
++
++
++class AppConfirmRequest(BaseModel):
++    preview_id: str = Field(min_length=20, max_length=100)
++    confirmed: bool = False
++
++
++class AppCancelRequest(BaseModel):
++    preview_id: str = Field(min_length=20, max_length=100)
+diff --git a/backend/jarvis/apps/__init__.py b/backend/jarvis/apps/__init__.py
+new file mode 100644
+index 0000000..5d9d45e
+--- /dev/null
++++ b/backend/jarvis/apps/__init__.py
+@@ -0,0 +1 @@
++"""Installed-application discovery and tolerant name matching."""
+diff --git a/backend/jarvis/apps/catalog.py b/backend/jarvis/apps/catalog.py
+new file mode 100644
+index 0000000..5a5817a
+--- /dev/null
++++ b/backend/jarvis/apps/catalog.py
+@@ -0,0 +1,523 @@
++"""Start Menu discovery, the built-in app map, and tolerant name matching.
++
++Every Windows path comes from the environment passed in, so this module imports
++and tests cleanly on any platform. Nothing here launches anything; the launcher
++in ``jarvis.apps.service`` owns execution.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import unicodedata
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Iterable, Mapping
++
++TATWEEL = "\u0640"
++ARABIC_MARKS = set(range(0x064B, 0x0653)) | {0x0670} | set(range(0x06D6, 0x06EE))
++LETTER_MAP = str.maketrans(
++    {
++        "\u0623": "\u0627",  # أ
++        "\u0625": "\u0627",  # إ
++        "\u0622": "\u0627",  # آ
++        "\u0671": "\u0627",  # ٱ
++        "\u0649": "\u064a",  # ى
++        "\u0626": "\u064a",  # ئ
++        "\u0624": "\u0648",  # ؤ
++        "\u0629": "\u0647",  # ة
++        "\ufefb": "\u0644\u0627",  # ﻻ
++    }
++)
++
++STOP_WORDS = {
++    "open",
++    "launch",
++    "start",
++    "run",
++    "app",
++    "apps",
++    "application",
++    "program",
++    "the",
++    "please",
++    "for",
++    "me",
++    "my",
++    "افتح",
++    "افتحلي",
++    "افتحلى",
++    "شغل",
++    "شغلي",
++    "شغلى",
++    "فتح",
++    "برنامج",
++    "تطبيق",
++    "البرنامج",
++    "التطبيق",
++    "لي",
++    "لى",
++    "من",
++    "فضلك",
++    "لو",
++    "سمحت",
++    "عايز",
++    "عاوز",
++    "بليز",
++}
++
++SKIP_NAME_TOKENS = (
++    "uninstall",
++    "unins",
++    "readme",
++    "read me",
++    "help",
++    "website",
++    "manual",
++    "documentation",
++    "licence",
++    "license",
++    "release notes",
++    "changelog",
++    "repair",
++    "setup",
++    "remove ",
++)
++
++MAX_SHORTCUTS = 400
++MAX_SCAN_DEPTH = 4
++
++
++def normalize(text: str) -> str:
++    """Case-fold, drop Arabic diacritics and tatweel, unify letter shapes, keep words."""
++    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
++    characters = [ch for ch in value if ch != TATWEEL and ord(ch) not in ARABIC_MARKS]
++    value = "".join(characters).translate(LETTER_MAP)
++    value = "".join(ch if (ch.isalnum() or ch.isspace()) else " " for ch in value)
++    return " ".join(value.split())
++
++
++def strip_article(word: str) -> str:
++    if len(word) > 3 and word.startswith("ال"):
++        return word[2:]
++    return word
++
++
++def _without_article(text: str) -> str:
++    return " ".join(strip_article(word) for word in text.split())
++
++
++def _without_stop_words(text: str) -> str:
++    return " ".join(word for word in text.split() if word not in STOP_WORDS)
++
++
++def match_variants(text: str) -> set[str]:
++    """Every spelling of one name that should be compared against another."""
++    base = normalize(text)
++    variants: set[str] = set()
++    for value in (base, _without_article(base), _without_stop_words(base)):
++        for candidate in (value, _without_article(value)):
++            if candidate:
++                variants.add(candidate)
++    return variants
++
++
++@dataclass(frozen=True)
++class BuiltinApp:
++    key: str
++    name: str
++    aliases: tuple[str, ...] = ()
++    executables: tuple[str, ...] = ()
++    store_package: str = ""
++    store_app_id: str = "App"
++
++
++BUILTIN_APPS: tuple[BuiltinApp, ...] = (
++    BuiltinApp(
++        key="whatsapp",
++        name="WhatsApp",
++        aliases=("واتساب", "واتس اب", "واتس أب", "وتساب", "whats app", "whatsapp desktop"),
++        executables=(
++            r"%LOCALAPPDATA%\Programs\WhatsApp\WhatsApp.exe",
++            r"%PROGRAMFILES%\WhatsApp\WhatsApp.exe",
++        ),
++        store_package="5319275A.WhatsAppDesktop",
++    ),
++    BuiltinApp(
++        key="telegram",
++        name="Telegram",
++        aliases=("تليجرام", "تلجرام", "تليقرام", "تلغرام", "تيليجرام", "telegram desktop"),
++        executables=(
++            r"%APPDATA%\Telegram Desktop\Telegram.exe",
++            r"%LOCALAPPDATA%\Programs\Telegram Desktop\Telegram.exe",
++        ),
++        store_package="TelegramMessengerLLP.TelegramDesktop",
++        store_app_id="TelegramDesktop",
++    ),
++    BuiltinApp(
++        key="chrome",
++        name="Google Chrome",
++        aliases=("كروم", "جوجل كروم", "متصفح جوجل", "متصفح", "chrome", "browser"),
++        executables=(
++            r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe",
++            r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe",
++            r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
++        ),
++    ),
++    BuiltinApp(
++        key="edge",
++        name="Microsoft Edge",
++        aliases=("ايدج", "إيدج", "ايدج بلس", "edge"),
++        executables=(
++            r"%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe",
++            r"%PROGRAMFILES%\Microsoft\Edge\Application\msedge.exe",
++        ),
++    ),
++    BuiltinApp(
++        key="code",
++        name="Visual Studio Code",
++        aliases=("في كود", "فيزوال ستوديو كود", "فيسكود", "vs code", "vscode", "code"),
++        executables=(
++            r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
++            r"%PROGRAMFILES%\Microsoft VS Code\Code.exe",
++        ),
++    ),
++    BuiltinApp(
++        key="notepad",
++        name="Notepad",
++        aliases=("المفكره", "مفكره", "نوتباد", "نوت باد", "دفتر", "دفتر الملاحظات"),
++        executables=(r"%SYSTEMROOT%\System32\notepad.exe", r"%WINDIR%\notepad.exe"),
++        store_package="Microsoft.WindowsNotepad",
++    ),
++    BuiltinApp(
++        key="calculator",
++        name="Calculator",
++        aliases=("الاله الحاسبه", "اله حاسبه", "الحاسبه", "حاسبه", "كالكوليتور", "calc"),
++        executables=(r"%SYSTEMROOT%\System32\calc.exe",),
++        store_package="Microsoft.WindowsCalculator",
++    ),
++    BuiltinApp(
++        key="paint",
++        name="Paint",
++        aliases=("الرسام", "رسام", "بانت", "بينت", "mspaint"),
++        executables=(r"%SYSTEMROOT%\System32\mspaint.exe",),
++        store_package="Microsoft.Paint",
++    ),
++    BuiltinApp(
++        key="explorer",
++        name="File Explorer",
++        aliases=("مستكشف الملفات", "الملفات", "اكسبلورر", "إكسبلورر", "explorer", "files"),
++        executables=(r"%SYSTEMROOT%\explorer.exe",),
++    ),
++    BuiltinApp(
++        key="word",
++        name="Microsoft Word",
++        aliases=("وورد", "الوورد", "word", "ms word"),
++        executables=(
++            r"%PROGRAMFILES%\Microsoft Office\root\Office16\WINWORD.EXE",
++            r"%PROGRAMFILES(X86)%\Microsoft Office\root\Office16\WINWORD.EXE",
++        ),
++    ),
++    BuiltinApp(
++        key="excel",
++        name="Microsoft Excel",
++        aliases=("اكسل", "إكسل", "الاكسل", "excel", "ms excel"),
++        executables=(
++            r"%PROGRAMFILES%\Microsoft Office\root\Office16\EXCEL.EXE",
++            r"%PROGRAMFILES(X86)%\Microsoft Office\root\Office16\EXCEL.EXE",
++        ),
++    ),
++    BuiltinApp(
++        key="powerpoint",
++        name="Microsoft PowerPoint",
++        aliases=("بوربوينت", "بور بوينت", "بوربينت", "powerpoint", "ppt"),
++        executables=(
++            r"%PROGRAMFILES%\Microsoft Office\root\Office16\POWERPNT.EXE",
++            r"%PROGRAMFILES(X86)%\Microsoft Office\root\Office16\POWERPNT.EXE",
++        ),
++    ),
++    BuiltinApp(
++        key="spotify",
++        name="Spotify",
++        aliases=("سبوتيفاي", "سبوتيفى", "سبوتي فاي"),
++        executables=(
++            r"%APPDATA%\Spotify\Spotify.exe",
++            r"%PROGRAMFILES%\Spotify\Spotify.exe",
++        ),
++        store_package="SpotifyAB.SpotifyMusic",
++        store_app_id="Spotify",
++    ),
++    BuiltinApp(
++        key="terminal",
++        name="Windows Terminal",
++        aliases=("الطرفيه", "ترمينال", "تيرمنال", "terminal", "wt"),
++        executables=(r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe",),
++        store_package="Microsoft.WindowsTerminal",
++    ),
++    BuiltinApp(
++        key="settings",
++        name="Settings",
++        aliases=("الاعدادات", "اعدادات", "settings"),
++        store_package="windows.immersivecontrolpanel",
++        store_app_id="microsoft.windows.immersivecontrolpanel",
++    ),
++)
++
++# Aliases for apps that are only known through their Start Menu shortcut.
++EXTRA_ALIASES: dict[str, str] = {
++    "فيس بوك": "facebook",
++    "فيسبوك": "facebook",
++    "انستجرام": "instagram",
++    "انستقرام": "instagram",
++    "تويتر": "twitter",
++    "كاميرا": "camera",
++    "الكاميرا": "camera",
++    "الصور": "photos",
++    "ستيم": "steam",
++    "فوتوشوب": "photoshop",
++    "اديوب": "adobe",
++    "ادوبي": "adobe",
++    "زوم": "zoom",
++    "تيمز": "teams",
++    "مايكروسوفت تيمز": "teams",
++    "ديسكورد": "discord",
++    "فلكس": "vlc",
++    "مشغل الوسائط": "media player",
++}
++
++
++def alias_map(builtins: Iterable[BuiltinApp] = BUILTIN_APPS) -> dict[str, str]:
++    """Normalized alias -> normalized canonical app name."""
++    mapping: dict[str, str] = {}
++    for app in builtins:
++        canonical = normalize(app.name)
++        for alias in (app.name, app.key, *app.aliases):
++            key = normalize(alias)
++            if key:
++                mapping.setdefault(key, canonical)
++    for alias, canonical in EXTRA_ALIASES.items():
++        mapping.setdefault(normalize(alias), normalize(canonical))
++    return mapping
++
++
++def app_id(kind: str, target: str) -> str:
++    digest = hashlib.sha1(f"{kind}:{target.casefold()}".encode("utf-8")).hexdigest()
++    return f"app-{digest[:10]}"
++
++
++@dataclass(frozen=True)
++class AppEntry:
++    id: str
++    name: str
++    source: str  # builtin | start_menu_user | start_menu_all_users
++    kind: str  # executable | shortcut | aumid
++    target: str
++    match_keys: frozenset[str] = field(default_factory=frozenset)
++
++    def public(self) -> dict[str, str]:
++        return {"id": self.id, "name": self.name, "source": self.source, "kind": self.kind}
++
++
++def make_entry(
++    name: str,
++    source: str,
++    kind: str,
++    target: str,
++    extra_keys: Iterable[str] = (),
++) -> AppEntry:
++    keys = match_variants(name)
++    for key in extra_keys:
++        keys.update(match_variants(key))
++    return AppEntry(
++        id=app_id(kind, target),
++        name=name,
++        source=source,
++        kind=kind,
++        target=target,
++        match_keys=frozenset(keys),
++    )
++
++
++def default_start_menu_dirs(environ: Mapping[str, str] | None = None) -> list[tuple[Path, str]]:
++    """Per-user and all-users Start Menu Programs folders."""
++    import os
++
++    env = os.environ if environ is None else environ
++    directories: list[tuple[Path, str]] = []
++    appdata = env.get("APPDATA")
++    programdata = env.get("PROGRAMDATA")
++    if appdata:
++        directories.append((Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", "start_menu_user"))
++    if programdata:
++        directories.append((Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", "start_menu_all_users"))
++    return directories
++
++
++def _expand(pattern: str, environ: Mapping[str, str]) -> Path:
++    expanded = pattern
++    for key, value in environ.items():
++        expanded = expanded.replace(f"%{key}%", value)
++    return Path(expanded)
++
++
++def _skip_shortcut(name: str) -> bool:
++    lowered = name.casefold()
++    return any(token in lowered for token in SKIP_NAME_TOKENS)
++
++
++def _iter_shortcuts(root: Path, max_depth: int = MAX_SCAN_DEPTH) -> Iterable[Path]:
++    stack: list[tuple[Path, int]] = [(root, 0)]
++    while stack:
++        directory, depth = stack.pop()
++        try:
++            children = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
++        except OSError:
++            continue
++        for child in children:
++            if child.name.startswith("."):
++                continue
++            if child.is_dir():
++                if depth + 1 <= max_depth:
++                    stack.append((child, depth + 1))
++                continue
++            if child.suffix.casefold() == ".lnk":
++                yield child
++
++
++def scan_start_menu(
++    directories: Iterable[tuple[Path, str]],
++    *,
++    max_shortcuts: int = MAX_SHORTCUTS,
++) -> list[AppEntry]:
++    entries: list[AppEntry] = []
++    for directory, source in directories:
++        root = Path(directory)
++        if not root.is_dir():
++            continue
++        for path in _iter_shortcuts(root):
++            if len(entries) >= max_shortcuts:
++                return entries
++            name = path.stem.strip()
++            if not name or _skip_shortcut(name):
++                continue
++            entries.append(make_entry(name=name, source=source, kind="shortcut", target=str(path)))
++    return entries
++
++
++STORE_PACKAGE_ROOTS = (
++    r"Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
++    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
++)
++
++
++def installed_store_families() -> dict[str, str]:
++    """Case-folded package name -> package family name, for installed Store apps."""
++    import os
++
++    if os.name != "nt":
++        return {}
++    try:
++        import winreg
++    except ImportError:
++        return {}
++
++    families: dict[str, str] = {}
++    for repository in STORE_PACKAGE_ROOTS:
++        try:
++            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, repository)
++        except OSError:
++            continue
++        try:
++            index = 0
++            while index < 2000:
++                try:
++                    package = winreg.EnumKey(key, index)
++                except OSError:
++                    break
++                index += 1
++                parts = package.split("_")
++                if len(parts) >= 5 and parts[0] and parts[-1]:
++                    families.setdefault(parts[0].casefold(), f"{parts[0]}_{parts[-1]}")
++        finally:
++            winreg.CloseKey(key)
++    return families
++
++
++def builtin_entries(
++    builtins: Iterable[BuiltinApp] = BUILTIN_APPS,
++    environ: Mapping[str, str] | None = None,
++    store_families: Mapping[str, str] | None = None,
++) -> list[AppEntry]:
++    import os
++
++    env = os.environ if environ is None else environ
++    families = installed_store_families() if store_families is None else store_families
++    entries: list[AppEntry] = []
++    for app in builtins:
++        created: AppEntry | None = None
++        for pattern in app.executables:
++            path = _expand(pattern, env)
++            try:
++                exists = path.is_file()
++            except OSError:
++                exists = False
++            if exists:
++                created = make_entry(
++                    name=app.name,
++                    source="builtin",
++                    kind="executable",
++                    target=str(path),
++                    extra_keys=app.aliases,
++                )
++                break
++        if created is None and app.store_package:
++            family = families.get(app.store_package.casefold())
++            if family:
++                created = make_entry(
++                    name=app.name,
++                    source="builtin",
++                    kind="aumid",
++                    target=f"{family}!{app.store_app_id}",
++                    extra_keys=app.aliases,
++                )
++        if created is not None:
++            entries.append(created)
++    return entries
++
++
++SOURCE_PRIORITY = {"builtin": 0, "start_menu_user": 1, "start_menu_all_users": 2}
++
++
++def build_index(
++    start_menu_dirs: Iterable[tuple[Path, str]],
++    builtins: Iterable[BuiltinApp] = BUILTIN_APPS,
++    environ: Mapping[str, str] | None = None,
++    store_families: Mapping[str, str] | None = None,
++) -> list[AppEntry]:
++    """One entry per app name, preferring the built-in map, then the user Start Menu."""
++    entries = builtin_entries(builtins, environ, store_families) + scan_start_menu(start_menu_dirs)
++    best: dict[str, AppEntry] = {}
++    for entry in entries:
++        key = normalize(entry.name)
++        if not key:
++            continue
++        current = best.get(key)
++        if current is None or SOURCE_PRIORITY.get(entry.source, 9) < SOURCE_PRIORITY.get(current.source, 9):
++            best[key] = entry
++    return sorted(best.values(), key=lambda entry: entry.name.casefold())
++
++
++def query_keys(name: str, aliases: Mapping[str, str] | None = None) -> list[str]:
++    """Search keys for what the user said, including alias expansions."""
++    mapping = alias_map() if aliases is None else aliases
++    keys: list[str] = []
++
++    def add(value: str) -> None:
++        if value and value not in keys:
++            keys.append(value)
++
++    for variant in sorted(match_variants(name)):
++        add(variant)
++    for key in list(keys):
++        add(mapping.get(key, ""))
++        add(_without_article(mapping.get(key, "")))
++    return keys
+diff --git a/backend/jarvis/apps/service.py b/backend/jarvis/apps/service.py
+new file mode 100644
+index 0000000..8d76175
+--- /dev/null
++++ b/backend/jarvis/apps/service.py
+@@ -0,0 +1,335 @@
++"""Preview-then-confirm launcher for installed applications.
++
++Mirrors ``jarvis.terminal.service``: a preview hands back a token that expires and
++can be spent once. Nothing outside the indexed Start Menu shortcuts, the built-in
++app map's executables, and the built-in Store app identifiers can ever be launched.
++No user-supplied arguments, no arbitrary paths, no shell.
++"""
++
++from __future__ import annotations
++
++import os
++import secrets
++import subprocess
++import threading
++import time
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Iterable, Mapping
++
++from jarvis.apps.catalog import (
++    BUILTIN_APPS,
++    AppEntry,
++    BuiltinApp,
++    _expand,
++    build_index,
++    default_start_menu_dirs,
++    installed_store_families,
++    normalize,
++    query_keys,
++)
++
++
++class AppLaunchError(RuntimeError):
++    """Raised when an app cannot be matched, validated, or launched."""
++
++
++class AppNotFoundError(AppLaunchError):
++    """No installed app matches the requested name."""
++
++
++class AmbiguousAppError(AppLaunchError):
++    """Several installed apps match; the caller must choose."""
++
++    def __init__(self, name: str, candidates: list[dict[str, str]]):
++        super().__init__(f"More than one app matches {name!r}.")
++        self.name = name
++        self.candidates = candidates
++
++
++@dataclass(frozen=True)
++class ResolveResult:
++    status: str  # matched | ambiguous | not_found
++    query: str
++    app: AppEntry | None = None
++    candidates: tuple[dict[str, str], ...] = ()
++
++    def public(self) -> dict[str, Any]:
++        return {
++            "status": self.status,
++            "query": self.query,
++            "app": self.app.public() if self.app else None,
++            "candidates": list(self.candidates),
++        }
++
++
++def _open_target(target: str) -> None:
++    """Hand a Start Menu shortcut or a Store app identifier to Windows."""
++    opener = getattr(os, "startfile", None)
++    if opener is None:
++        raise AppLaunchError("Opening applications is only supported on Windows.")
++    try:
++        opener(target)
++    except OSError as exc:
++        raise AppLaunchError(f"Windows could not open {target}: {exc}") from exc
++
++
++class AppLauncher:
++    PREVIEW_TTL_SECONDS = 60
++    MAX_PENDING_PREVIEWS = 64
++    INDEX_TTL_SECONDS = 300
++    MAX_CANDIDATES = 6
++
++    def __init__(
++        self,
++        start_menu_dirs: Iterable[tuple[Path, str]] | None = None,
++        builtins: Iterable[BuiltinApp] = BUILTIN_APPS,
++        environ: Mapping[str, str] | None = None,
++        store_families: Mapping[str, str] | None = None,
++    ):
++        self._start_menu_dirs = list(
++            default_start_menu_dirs(environ) if start_menu_dirs is None else start_menu_dirs
++        )
++        self._builtins = tuple(builtins)
++        self._environ = environ
++        self._store_families = store_families
++        self._pending: dict[str, tuple[str, float]] = {}
++        self._lock = threading.Lock()
++        self._index: list[AppEntry] = []
++        self._index_built_at = 0.0
++
++    # ------------------------------------------------------------------ index
++
++    def index(self, force: bool = False) -> list[AppEntry]:
++        now = time.monotonic()
++        if not force and self._index and now - self._index_built_at < self.INDEX_TTL_SECONDS:
++            return self._index
++        families = self._store_families
++        if families is None:
++            families = installed_store_families()
++        entries = build_index(self._start_menu_dirs, self._builtins, self._environ, families)
++        self._index = entries
++        self._index_built_at = now
++        return entries
++
++    def list_apps(self) -> list[dict[str, str]]:
++        return [entry.public() for entry in self.index()]
++
++    # ---------------------------------------------------------------- resolve
++
++    def resolve(self, name: str) -> ResolveResult:
++        query = str(name or "").strip()
++        if not query:
++            return ResolveResult("not_found", query)
++
++        entries = self.index()
++        for entry in entries:
++            if entry.id == query:
++                return ResolveResult("matched", query, app=entry)
++
++        keys = query_keys(query)
++        if not keys:
++            return ResolveResult("not_found", query)
++
++        exact = [entry for entry in entries if entry.match_keys.intersection(keys)]
++        if len(exact) == 1:
++            return ResolveResult("matched", query, app=exact[0])
++        if len(exact) > 1:
++            return ResolveResult("ambiguous", query, candidates=self._candidates(exact))
++
++        partial = [
++            entry
++            for entry in entries
++            if any(
++                len(key) >= 3
++                and (key in normalize(entry.name) or normalize(entry.name) in key)
++                for key in keys
++            )
++        ]
++        if len(partial) == 1:
++            return ResolveResult("matched", query, app=partial[0])
++        if partial:
++            return ResolveResult("ambiguous", query, candidates=self._candidates(partial))
++        return ResolveResult("not_found", query)
++
++    @staticmethod
++    def _candidates(entries: list[AppEntry]) -> tuple[dict[str, str], ...]:
++        unique: dict[str, dict[str, str]] = {}
++        for entry in entries:
++            unique.setdefault(normalize(entry.name), entry.public())
++        return tuple(list(unique.values())[: AppLauncher.MAX_CANDIDATES])
++
++    # ---------------------------------------------------------------- preview
++
++    def preview(self, name: str) -> dict[str, Any]:
++        result = self.resolve(name)
++        if result.status == "not_found":
++            raise AppNotFoundError(f'No installed app matches "{result.query}".')
++        if result.status == "ambiguous":
++            raise AmbiguousAppError(result.query, list(result.candidates))
++        assert result.app is not None
++
++        now = time.monotonic()
++        with self._lock:
++            expired = [key for key, (_, expiry) in self._pending.items() if expiry <= now]
++            for key in expired:
++                self._pending.pop(key, None)
++            if len(self._pending) >= self.MAX_PENDING_PREVIEWS:
++                raise AppLaunchError("Too many pending previews. Wait for an earlier one to expire.")
++            preview_id = secrets.token_urlsafe(32)
++            self._pending[preview_id] = (result.app.id, now + self.PREVIEW_TTL_SECONDS)
++
++        return {
++            "preview_id": preview_id,
++            "action": "open_app",
++            "app": result.app.public(),
++            "description": f"Open {result.app.name}.",
++            "requires_confirmation": True,
++            "expires_in_seconds": self.PREVIEW_TTL_SECONDS,
++            "execution_mode": "start_menu_or_known_executable_no_shell",
++        }
++
++    def cancel(self, preview_id: str) -> bool:
++        with self._lock:
++            return self._pending.pop(preview_id, None) is not None
++
++    def execute(self, preview_id: str, confirmed: bool) -> dict[str, Any]:
++        if not confirmed:
++            raise PermissionError("Explicit confirmation is required to open an application.")
++
++        # Spend the token under the lock: one preview, one launch.
++        with self._lock:
++            entry = self._pending.pop(preview_id, None)
++        if entry is None:
++            raise PermissionError("This preview is invalid, already used, or expired.")
++
++        app_id, expiry = entry
++        if expiry <= time.monotonic():
++            raise PermissionError("This preview has expired. Ask for a new one.")
++
++        # Re-resolve against a fresh index so a deleted or swapped shortcut cannot be launched.
++        current = next((item for item in self.index(force=True) if item.id == app_id), None)
++        if current is None:
++            raise AppLaunchError("That app is no longer available in the Start Menu.")
++
++        self.validate(current)
++        return self.launch(current)
++
++    # -------------------------------------------------------------- execution
++
++    def _builtin_executables(self) -> set[str]:
++        allowed: set[str] = set()
++        for app in self._builtins:
++            for pattern in app.executables:
++                allowed.add(str(_expand(pattern, self._environ or os.environ)).casefold())
++        return allowed
++
++    def _builtin_aumids(self) -> set[str]:
++        return {entry.target for entry in self.index() if entry.kind == "aumid"}
++
++    def validate(self, entry: AppEntry) -> None:
++        if entry.kind == "shortcut":
++            target = Path(entry.target)
++            if target.suffix.casefold() != ".lnk":
++                raise AppLaunchError("Only Start Menu shortcuts can be launched by name.")
++            try:
++                resolved = target.resolve()
++            except OSError as exc:
++                raise AppLaunchError(f"Could not resolve that shortcut: {exc}") from exc
++            roots = []
++            for directory, _ in self._start_menu_dirs:
++                try:
++                    roots.append(Path(directory).resolve())
++                except OSError:
++                    continue
++            if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
++                raise AppLaunchError("That shortcut is outside the Start Menu folders.")
++            if not resolved.is_file():
++                raise AppLaunchError("That shortcut no longer exists.")
++            return
++
++        if entry.kind == "executable":
++            if entry.target.casefold() not in self._builtin_executables():
++                raise AppLaunchError("That executable is not in the built-in app map.")
++            if not Path(entry.target).is_file():
++                raise AppLaunchError("That executable no longer exists.")
++            return
++
++        if entry.kind == "aumid":
++            if entry.target not in self._builtin_aumids():
++                raise AppLaunchError("That Store app identifier is not in the built-in app map.")
++            return
++
++        raise AppLaunchError("Unsupported launch target.")
++
++    def launch(self, entry: AppEntry) -> dict[str, Any]:
++        if entry.kind == "shortcut":
++            _open_target(entry.target)
++            return self._result(entry, message=f"Asked Windows to open {entry.name}.", process_id=None)
++
++        if entry.kind == "aumid":
++            _open_target(f"shell:AppsFolder\\{entry.target}")
++            return self._result(entry, message=f"Asked Windows to open {entry.name}.", process_id=None)
++
++        try:
++            process = subprocess.Popen(
++                [entry.target],
++                shell=False,
++                stdin=subprocess.DEVNULL,
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++                close_fds=True,
++            )
++        except OSError as exc:
++            raise AppLaunchError(f"Could not launch {entry.name}: {exc}") from exc
++        return self._result(entry, message=f"Application launch requested for {entry.name}.", process_id=process.pid)
++
++    @staticmethod
++    def _result(entry: AppEntry, *, message: str, process_id: int | None) -> dict[str, Any]:
++        return {
++            "action": "open_app",
++            "status": "launched",
++            "completed": True,
++            "app": entry.public(),
++            "message": message,
++            "process_id": process_id,
++        }
++
++
++class PendingAppPreviews:
++    """One unconfirmed app preview per conversation, so a spoken "yes" can finish it.
++
++    The token still lives in the launcher; this only remembers which token belongs to
++    which conversation, and forgets it when it is answered, replaced, or expired.
++    """
++
++    def __init__(self, ttl_seconds: int = AppLauncher.PREVIEW_TTL_SECONDS, max_entries: int = 32):
++        self.ttl_seconds = ttl_seconds
++        self.max_entries = max_entries
++        self._entries: dict[str, tuple[str, float]] = {}
++        self._lock = threading.Lock()
++
++    def remember(self, conversation_id: str, preview_id: str) -> None:
++        now = time.monotonic()
++        with self._lock:
++            for key, (_, expiry) in list(self._entries.items()):
++                if expiry <= now:
++                    self._entries.pop(key, None)
++            if len(self._entries) >= self.max_entries:
++                oldest = min(self._entries, key=lambda key: self._entries[key][1])
++                self._entries.pop(oldest, None)
++            self._entries[conversation_id] = (preview_id, now + self.ttl_seconds)
++
++    def take(self, conversation_id: str) -> str | None:
++        with self._lock:
++            entry = self._entries.pop(conversation_id, None)
++        if entry is None:
++            return None
++        preview_id, expiry = entry
++        if expiry <= time.monotonic():
++            return None
++        return preview_id
++
++    def clear(self, conversation_id: str) -> None:
++        with self._lock:
++            self._entries.pop(conversation_id, None)
+diff --git a/backend/jarvis/intelligence/assistant.py b/backend/jarvis/intelligence/assistant.py
+new file mode 100644
+index 0000000..e4dd9ff
+--- /dev/null
++++ b/backend/jarvis/intelligence/assistant.py
+@@ -0,0 +1,254 @@
++"""The chat brain: one short reply, optionally one structured tool request.
++
++The model never executes anything. It answers in two or three sentences and, when
++the request maps to a real tool, names that tool so the backend can run it through
++the same preview/confirm path the panels use.
++"""
++
++from __future__ import annotations
++
++from typing import Any, Literal
++
++from pydantic import BaseModel, Field, ValidationError
++
++from jarvis.intelligence.ollama_provider import OllamaProvider, OllamaUnavailable
++
++ToolName = Literal[
++    "none",
++    "open_app",
++    "list_apps",
++    "terminal_action",
++    "web_search",
++    "web_research",
++    "file_search",
++    "file_read",
++    "screen_capture",
++    "screen_analyze",
++    "screen_elements",
++]
++
++TOOLS_NEEDING_ARGUMENT = {"open_app", "terminal_action", "web_search", "web_research", "file_search", "file_read"}
++
++SYSTEM_PROMPT = (
++    "You are JARVIS, Bashar's local desktop assistant running on his Windows laptop. "
++    "Everything runs on his machine; the local model is yours.\n\n"
++    "WHAT YOU CAN ACTUALLY DO (all built and wired to the backend):\n"
++    "- open_app: open an installed Windows app by name. Start Menu apps and common apps work "
++    "(WhatsApp, Telegram, Chrome, Edge, Visual Studio Code, Notepad, Calculator, Paint, File Explorer, "
++    "Word, Excel, PowerPoint, Spotify, Windows Terminal, Settings). It asks him to confirm before it opens.\n"
++    "- list_apps: list the apps you can open.\n"
++    "- terminal_action: run one of a fixed allowlist of diagnostics (Python, Node and Git versions, workspace "
++    "path, workspace listing) or open Notepad, Calculator, File Explorer or the local JARVIS page. Confirmation "
++    "required, no arbitrary commands.\n"
++    "- web_search and web_research: search the public web and read public pages.\n"
++    "- file_search and file_read: search and read files inside the folders he approved.\n"
++    "- screen_capture and screen_analyze: take a screenshot when he asks and describe it with a local vision model.\n"
++    "- screen_elements: read the controls of the window in front, read-only.\n"
++    "- Conversation memory and spoken replies are built in.\n\n"
++    "WHAT YOU CANNOT DO YET: type into other programs, press keys, click arbitrary buttons, run arbitrary shell or "
++    "PowerShell commands, delete or move files, send messages, email or WhatsApp messages for him, control the "
++    "mouse or keyboard, install software, or change Windows settings. If he asks for one of those, say in one short "
++    "sentence that it is not built yet, and offer the closest thing you do have.\n\n"
++    "STYLE:\n"
++    "- Two or three sentences at most. No preamble, no bullet lists, no restating his question.\n"
++    "- Egyptian Arabic (masri) when he writes Arabic. English when he writes English. Mix when he mixes.\n"
++    "- Never say 'as an AI', never apologise for being an assistant, never offer a menu of options he did not ask for.\n"
++    "- Never claim you opened, ran, searched or changed anything. You only name the tool; the backend executes it "
++    "and tells him what actually happened.\n\n"
++    "TOOL RULES:\n"
++    "- If the request maps to a tool above, set \"tool\" to that tool and put only the target in \"tool_argument\" "
++    "(for open_app, the app name as he said it, for example \"واتساب\").\n"
++    "- Otherwise set \"tool\" to \"none\" and \"tool_argument\" to \"\".\n"
++    "- Never put tool names, JSON or technical detail inside \"reply\".\n"
++    "- Return only JSON matching the schema."
++)
++
++
++class AssistantTurn(BaseModel):
++    reply: str = Field(min_length=1, max_length=800)
++    tool: ToolName = "none"
++    tool_argument: str = Field(default="", max_length=120)
++
++
++class AssistantBrain:
++    def __init__(self, provider: OllamaProvider):
++        self.provider = provider
++
++    @staticmethod
++    def system_prompt() -> str:
++        return SYSTEM_PROMPT
++
++    def respond(self, message: str, history: list[dict[str, str]] | None = None) -> dict[str, Any]:
++        messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
++        for item in (history or [])[-8:]:
++            role = item.get("role")
++            content = item.get("content", "")
++            if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
++                messages.append({"role": role, "content": content[:1200]})
++        messages.append({"role": "user", "content": message[:4000]})
++
++        try:
++            raw = self.provider.structured_chat(
++                messages=messages,
++                schema=AssistantTurn.model_json_schema(),
++                options={"num_ctx": 4096, "num_predict": 220, "temperature": 0.3},
++            )
++            turn = AssistantTurn.model_validate(raw)
++        except (OllamaUnavailable, ValidationError, ValueError, TypeError) as exc:
++            raise ValueError(f"Could not produce a valid reply: {exc}") from exc
++
++        data = turn.model_dump()
++        argument = str(data.get("tool_argument") or "").strip()
++        if data["tool"] == "none":
++            argument = ""
++        elif not argument and data["tool"] in TOOLS_NEEDING_ARGUMENT:
++            # No target means there is nothing to run; fall back to a plain answer.
++            data["tool"] = "none"
++        data["tool_argument"] = argument[:120]
++        return data
++
++
++def is_arabic(text: str) -> bool:
++    return any("\u0600" <= character <= "\u06ff" for character in str(text or ""))
++
++
++YES_WORDS = {
++    "ايوه",
++    "ايوة",
++    "ايوا",
++    "ايوه يا جارفيس",
++    "نعم",
++    "تمام",
++    "ماشي",
++    "يلا",
++    "اكد",
++    "افتحه",
++    "افتحها",
++    "اه",
++    "اها",
++    "yes",
++    "yeah",
++    "yep",
++    "yup",
++    "ok",
++    "okay",
++    "sure",
++    "confirm",
++    "go ahead",
++    "do it",
++    "open it",
++}
++
++NO_WORDS = {
++    "لا",
++    "لأ",
++    "لاء",
++    "مش دلوقتي",
++    "بلاش",
++    "الغاء",
++    "الغي",
++    "no",
++    "nope",
++    "cancel",
++    "stop",
++    "never mind",
++    "nevermind",
++    "dont",
++    "don t",
++}
++
++
++APP_INTENT_WORDS = {"افتح", "افتحلي", "افتحلى", "شغل", "شغلي", "فتح", "open", "launch", "start"}
++
++
++def app_name_from_request(message: str) -> str | None:
++    """The app name in a plain "open X" request, without asking the model.
++
++    Only a leading intent word followed by a name counts, so ordinary sentences are
++    left to the model. Returns None when the message is not shaped like a request.
++    """
++    from jarvis.apps.catalog import normalize
++
++    tokens = normalize(message).split()
++    if len(tokens) < 2 or tokens[0] not in APP_INTENT_WORDS:
++        return None
++    name = " ".join(tokens[1:]).strip()
++    if not name or len(name) > 60:
++        return None
++    return name
++
++
++def _answer_key(text: str) -> str:
++    from jarvis.apps.catalog import normalize
++
++    return normalize(text)
++
++
++def is_confirmation(text: str) -> bool:
++    """True when the message is a bare yes (Arabic or English), not a new request."""
++    key = _answer_key(text)
++    if not key or len(key.split()) > 3:
++        return False
++    return key in YES_WORDS or key.startswith("ايوه") or key.startswith("تمام")
++
++
++def is_cancellation(text: str) -> bool:
++    """True when the message is a bare no (Arabic or English)."""
++    key = _answer_key(text)
++    if not key or len(key.split()) > 3:
++        return False
++    return key in NO_WORDS
++
++
++def describe_action(action: dict[str, Any], message: str) -> str:
++    """The sentence JARVIS says after a tool request. Written by code, not the model."""
++    arabic = is_arabic(message)
++    status = action.get("status")
++    app = (action.get("app") or {}).get("name") or action.get("query") or ""
++
++    if status == "confirmation_required":
++        if arabic:
++            return f"محتاج تأكيدك قبل ما أفتح {app}."
++        return f"I need your confirmation before I open {app}."
++
++    if status == "ambiguous":
++        names = [candidate.get("name", "") for candidate in action.get("candidates", [])[:4]]
++        joined = "، ".join(name for name in names if name) if arabic else ", ".join(name for name in names if name)
++        if arabic:
++            return f"في أكتر من برنامج بالاسم ده: {joined}. أنهي واحد؟"
++        return f"More than one app matches: {joined}. Which one?"
++
++    if status == "not_found":
++        if arabic:
++            return f"مش لاقي برنامج اسمه «{app}» في Start Menu."
++        return f"I could not find an app called \"{app}\" in the Start Menu."
++
++    if status == "completed" and action.get("tool") == "list_apps":
++        count = int(action.get("count") or 0)
++        if arabic:
++            return f"عندي {count} برنامج أقدر أفتحهم."
++        return f"I can open {count} apps."
++
++    if status == "launched":
++        if arabic:
++            return f"بفتح {app} دلوقتي."
++        return f"Opening {app} now."
++
++    if status == "cancelled":
++        if arabic:
++            return "تمام، مش هفتحه."
++        return "Okay, not opening it."
++
++    if status == "expired":
++        if arabic:
++            return "التأكيد ده انتهى. قولي تاني عايز تفتح إيه."
++        return "That confirmation expired. Tell me again which app you want."
++
++    if status == "failed":
++        if arabic:
++            return f"حاولت أفتح {app} بس ويندوز ما فتحهاش."
++        return f"I tried to open {app}, but Windows did not open it."
++
++    if arabic:
++        return "الأداة دي موجودة في البانل تحت، ولسه مش موصولة بالشات."
++    return "That tool lives in the panel below; it is not wired to chat yet."
+diff --git a/backend/jarvis/intelligence/ollama_provider.py b/backend/jarvis/intelligence/ollama_provider.py
+index c0a86c2..65a1545 100644
+--- a/backend/jarvis/intelligence/ollama_provider.py
++++ b/backend/jarvis/intelligence/ollama_provider.py
+@@ -78,8 +78,10 @@ class OllamaProvider:
+         message: str,
+         history: list[dict[str, str]] | None = None,
+         max_tokens: int = 384,
++        system_prompt: str | None = None,
+     ) -> str:
+-        system_prompt = (
++        """Single-turn chat. /api/chat uses AssistantBrain instead, which supplies its own prompt."""
++        system_prompt = system_prompt or (
+             "You are JARVIS, a helpful bilingual desktop assistant. "
+             "You understand Egyptian Arabic and English. Reply in the language used by the user; "
+             "when the user mixes both, respond naturally in the same mix. "
+diff --git a/backend/jarvis/main.py b/backend/jarvis/main.py
+index 7601ea8..a30e871 100644
+--- a/backend/jarvis/main.py
++++ b/backend/jarvis/main.py
+@@ -6,6 +6,9 @@ from fastapi.responses import Response
+ from fastapi.middleware.cors import CORSMiddleware
+ 
+ from jarvis.api.schemas import (
++    AppCancelRequest,
++    AppConfirmRequest,
++    AppOpenRequest,
+     ChatRequest,
+     FileSearchRequest,
+     FileRootRequest,
+@@ -26,9 +29,23 @@ from jarvis.api.schemas import (
+     WebResearchRequest,
+     WebSearchRequest,
+ )
++from jarvis.apps.service import (
++    AmbiguousAppError,
++    AppLaunchError,
++    AppLauncher,
++    AppNotFoundError,
++    PendingAppPreviews,
++)
+ from jarvis.core.config import settings
+ from jarvis.filesystem.service import WorkspaceFileService
+ from jarvis.filesystem.intelligence import FileIntelligenceService
++from jarvis.intelligence.assistant import (
++    AssistantBrain,
++    app_name_from_request,
++    describe_action,
++    is_cancellation,
++    is_confirmation,
++)
+ from jarvis.intelligence.ollama_provider import OllamaProvider, OllamaUnavailable
+ from jarvis.intelligence.planner import PlanningError, TaskPlanner
+ from jarvis.intelligence.web_research import WebResearchError, WebSearchService
+@@ -63,6 +80,9 @@ audit = AuditLog(settings.data_dir / "jarvis.sqlite3")
+ memory = ConversationMemory(settings.data_dir / "jarvis.sqlite3")
+ llm = OllamaProvider(settings.ollama_base_url, settings.ollama_model or "qwen2.5:3b")
+ planner = TaskPlanner(llm)
++assistant = AssistantBrain(llm)
++app_launcher = AppLauncher()
++app_previews = PendingAppPreviews()
+ web_research = WebSearchService()
+ vision = VisionService(settings.ollama_base_url, settings.vision_model)
+ ui_clicker = SafeUIClicker()
+@@ -101,23 +121,163 @@ def conversation_history(
+     return {"messages": memory.recent(conversation_id, limit), "conversation_id": conversation_id}
+ 
+ 
++def _answer(reply: str, action: dict[str, object], *, executed: bool = False) -> dict[str, object]:
++    return {
++        "reply": reply,
++        "status": "ok",
++        "provider": "local",
++        "model": llm.model,
++        "tool_request": {"tool": "open_app", "argument": ""},
++        "action": action,
++        "executed": executed,
++    }
++
++
++def _finish_app_confirmation(conversation_id: str, preview_id: str, message: str) -> dict[str, object]:
++    """Spend the app preview the user just said yes to."""
++    try:
++        result = app_launcher.execute(preview_id, confirmed=True)
++    except PermissionError as exc:
++        audit.record("app_open_confirm_denied", {"preview_suffix": preview_id[-8:], "reason": str(exc)[:140]})
++        reply = describe_action({"status": "expired"}, message)
++        memory.add(conversation_id, "assistant", reply)
++        return _answer(reply, {"status": "expired", "tool": "open_app"})
++    except AppLaunchError as exc:
++        audit.record("app_open_failed", {"preview_suffix": preview_id[-8:], "reason": str(exc)[:160]})
++        reply = describe_action({"status": "failed", "app": {"name": ""}}, message)
++        memory.add(conversation_id, "assistant", reply)
++        return _answer(reply, {"status": "failed", "tool": "open_app"})
++
++    audit.record("app_opened", {"app": result["app"]["name"], "kind": result["app"]["kind"], "spoken": True})
++    reply = describe_action(result, message)
++    memory.add(conversation_id, "assistant", reply)
++    return _answer(reply, result, executed=True)
++
++
++def open_app_action(name: str) -> dict[str, object]:
++    """Resolve an app name into a confirmation preview, candidates, or a miss."""
++    query = name.strip()
++    if not query:
++        return {"status": "not_found", "tool": "open_app", "query": "", "candidates": []}
++    try:
++        preview = app_launcher.preview(query)
++    except AmbiguousAppError as exc:
++        audit.record("app_open_ambiguous", {"query": query[:80], "candidate_count": len(exc.candidates)})
++        return {"status": "ambiguous", "tool": "open_app", "query": query, "candidates": list(exc.candidates)}
++    except AppNotFoundError:
++        audit.record("app_open_not_found", {"query": query[:80]})
++        return {"status": "not_found", "tool": "open_app", "query": query, "candidates": []}
++    except AppLaunchError as exc:
++        audit.record("app_open_preview_failed", {"query": query[:80], "reason": str(exc)[:160]})
++        return {"status": "not_found", "tool": "open_app", "query": query, "candidates": []}
++    audit.record(
++        "app_open_preview_created",
++        {"query": query[:80], "app": preview["app"]["name"], "preview_suffix": preview["preview_id"][-8:]},
++    )
++    return {"status": "confirmation_required", "tool": "open_app", **preview}
++
++
+ @app.post("/api/chat")
+-def chat(payload: ChatRequest) -> dict[str, str]:
++def chat(payload: ChatRequest) -> dict[str, object]:
+     message = payload.message.strip()
+     history = memory.recent(payload.conversation_id, limit=10)
+     memory.add(payload.conversation_id, "user", message)
+     audit.record("chat_message", {"chars": len(message), "conversation_id": payload.conversation_id})
++    # A spoken yes/no finishes an app preview that is already waiting, before the model is asked.
++    pending_preview = app_previews.take(payload.conversation_id)
++    if pending_preview is not None:
++        if is_confirmation(message):
++            return _finish_app_confirmation(payload.conversation_id, pending_preview, message)
++        if is_cancellation(message):
++            app_launcher.cancel(pending_preview)
++            audit.record("app_open_preview_cancelled", {"preview_suffix": pending_preview[-8:], "spoken": True})
++            reply = describe_action({"status": "cancelled"}, message)
++            memory.add(payload.conversation_id, "assistant", reply)
++            return _answer(reply, {"status": "cancelled", "tool": "open_app"})
++        # Anything else replaces the waiting question.
++        app_launcher.cancel(pending_preview)
++
++    # "Open X" is answered directly, so the commonest request never waits on the model.
++    quick_name = app_name_from_request(message)
++    if quick_name:
++        quick_action = open_app_action(quick_name)
++        if quick_action.get("status") in {"confirmation_required", "ambiguous"}:
++            if quick_action.get("status") == "confirmation_required":
++                app_previews.remember(payload.conversation_id, str(quick_action["preview_id"]))
++            reply = describe_action(quick_action, message)
++            memory.add(payload.conversation_id, "assistant", reply)
++            audit.record("chat_response", {"model": "direct", "chars": len(reply), "tool": "open_app"})
++            return {
++                "reply": reply,
++                "status": "ok",
++                "provider": "local",
++                "model": llm.model,
++                "tool_request": {"tool": "open_app", "argument": quick_name},
++                "action": quick_action,
++                "executed": False,
++            }
++
+     try:
+-        reply = llm.chat(message, history=history)
++        turn = assistant.respond(message, history=history)
+     except OllamaUnavailable as exc:
+         audit.record("chat_unavailable", {"reason": str(exc)[:300]})
+         raise HTTPException(
+             status_code=503,
+             detail="Local AI is unavailable. Check that Ollama is running and the selected model is installed.",
+         ) from exc
++    except ValueError as exc:
++        # A small model can fumble the JSON schema. Fall back to a plain short answer
++        # rather than failing the conversation; that path never claims an action.
++        audit.record("chat_invalid_reply", {"reason": str(exc)[:300], "fallback": "plain_chat"})
++        try:
++            reply = llm.chat(message, history=history, max_tokens=180)
++        except OllamaUnavailable as unavailable:
++            raise HTTPException(
++                status_code=503,
++                detail="Local AI is unavailable. Check that Ollama is running and the selected model is installed.",
++            ) from unavailable
++        memory.add(payload.conversation_id, "assistant", reply)
++        return {
++            "reply": reply,
++            "status": "ok",
++            "provider": "ollama",
++            "model": llm.model,
++            "tool_request": {"tool": "none", "argument": ""},
++            "action": None,
++            "executed": False,
++            "fallback": True,
++        }
++
++    tool = str(turn.get("tool") or "none")
++    argument = str(turn.get("tool_argument") or "")
++    reply = str(turn["reply"])
++    action: dict[str, object] | None = None
++
++    if tool == "open_app":
++        action = open_app_action(argument)
++        reply = describe_action(action, message)
++        if action.get("status") == "confirmation_required" and isinstance(action.get("preview_id"), str):
++            app_previews.remember(payload.conversation_id, str(action["preview_id"]))
++    elif tool == "list_apps":
++        available = app_launcher.list_apps()
++        action = {"status": "completed", "tool": "list_apps", "apps": available, "count": len(available)}
++        reply = describe_action(action, message)
++    elif tool != "none":
++        # These panels own their own endpoints; chat names the tool and says so honestly.
++        action = {"status": "not_executed", "tool": tool, "argument": argument}
++        reply = describe_action(action, message)
++
+     memory.add(payload.conversation_id, "assistant", reply)
+-    audit.record("chat_response", {"model": llm.model, "chars": len(reply)})
+-    return {"reply": reply, "status": "ok", "provider": "ollama", "model": llm.model}
++    audit.record("chat_response", {"model": llm.model, "chars": len(reply), "tool": tool})
++    return {
++        "reply": reply,
++        "status": "ok",
++        "provider": "ollama",
++        "model": llm.model,
++        "tool_request": {"tool": tool, "argument": argument},
++        "action": action,
++        "executed": bool(action and action.get("status") == "launched"),
++    }
+ 
+ 
+ @app.post("/api/planner/plan")
+@@ -421,3 +581,63 @@ def execute_terminal_action(payload: TerminalExecuteRequest) -> dict[str, object
+ def legacy_terminal_run() -> dict[str, str]:
+     raise HTTPException(status_code=410, detail="Direct terminal execution is disabled. Use preview then explicit one-time approval.")
+ 
++
++@app.get("/api/apps/list")
++def apps_list() -> dict[str, object]:
++    available = app_launcher.list_apps()
++    audit.record("apps_listed", {"count": len(available)})
++    return {
++        "apps": available,
++        "count": len(available),
++        "requires_confirmation": True,
++        "source": "Start Menu shortcuts and the built-in app map",
++    }
++
++
++@app.post("/api/apps/open")
++def apps_open(payload: AppOpenRequest) -> dict[str, object]:
++    try:
++        preview = app_launcher.preview(payload.name)
++    except AmbiguousAppError as exc:
++        audit.record("app_open_ambiguous", {"query": payload.name[:80], "candidate_count": len(exc.candidates)})
++        return {
++            "status": "ambiguous",
++            "query": payload.name,
++            "candidates": list(exc.candidates),
++            "requires_confirmation": False,
++        }
++    except AppNotFoundError as exc:
++        audit.record("app_open_not_found", {"query": payload.name[:80]})
++        raise HTTPException(status_code=404, detail=str(exc)) from exc
++    except AppLaunchError as exc:
++        audit.record("app_open_preview_failed", {"query": payload.name[:80], "reason": str(exc)[:160]})
++        raise HTTPException(status_code=409, detail=str(exc)) from exc
++    audit.record(
++        "app_open_preview_created",
++        {"query": payload.name[:80], "app": preview["app"]["name"], "preview_suffix": preview["preview_id"][-8:]},
++    )
++    return {"status": "confirmation_required", **preview}
++
++
++@app.post("/api/apps/cancel")
++def apps_cancel(payload: AppCancelRequest) -> dict[str, bool]:
++    cancelled = app_launcher.cancel(payload.preview_id)
++    audit.record("app_open_preview_cancelled", {"preview_suffix": payload.preview_id[-8:], "cancelled": cancelled})
++    return {"cancelled": cancelled}
++
++
++@app.post("/api/apps/confirm")
++def apps_confirm(payload: AppConfirmRequest) -> dict[str, object]:
++    if not payload.confirmed:
++        raise HTTPException(status_code=403, detail="Explicit confirmation is required to open an application.")
++    try:
++        result = app_launcher.execute(payload.preview_id, confirmed=True)
++    except PermissionError as exc:
++        audit.record("app_open_confirm_denied", {"preview_suffix": payload.preview_id[-8:], "reason": str(exc)[:140]})
++        raise HTTPException(status_code=403, detail=str(exc)) from exc
++    except AppLaunchError as exc:
++        audit.record("app_open_failed", {"preview_suffix": payload.preview_id[-8:], "reason": str(exc)[:160]})
++        raise HTTPException(status_code=409, detail=str(exc)) from exc
++    audit.record("app_opened", {"app": result["app"]["name"], "kind": result["app"]["kind"], "launched": True})
++    return result
++
+diff --git a/tests/test_app_launcher.py b/tests/test_app_launcher.py
+new file mode 100644
+index 0000000..268cd78
+--- /dev/null
++++ b/tests/test_app_launcher.py
+@@ -0,0 +1,280 @@
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import MagicMock, patch
++
++from jarvis.apps.catalog import BuiltinApp, make_entry, normalize
++from jarvis.apps.service import (
++    AmbiguousAppError,
++    AppLaunchError,
++    AppLauncher,
++    AppNotFoundError,
++    PendingAppPreviews,
++)
++
++
++def touch(path: Path) -> Path:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_bytes(b"")
++    return path
++
++
++class LauncherFixture(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.root = Path(self.temp.name)
++        self.user_menu = self.root / "StartMenuUser" / "Programs"
++        self.all_users_menu = self.root / "StartMenuCommon" / "Programs"
++
++        touch(self.user_menu / "WhatsApp.lnk")
++        touch(self.user_menu / "Google Chrome.lnk")
++        touch(self.user_menu / "Visual Studio Code.lnk")
++        touch(self.user_menu / "Photos.lnk")
++        touch(self.user_menu / "Accessories" / "Calculator.lnk")
++        touch(self.user_menu / "Uninstall WhatsApp.lnk")
++        touch(self.all_users_menu / "Photos Legacy.lnk")
++        touch(self.all_users_menu / "Microsoft Word.lnk")
++
++        self.directories = [
++            (self.user_menu, "start_menu_user"),
++            (self.all_users_menu, "start_menu_all_users"),
++        ]
++
++    def tearDown(self):
++        self.temp.cleanup()
++
++    def launcher(self, builtins=()) -> AppLauncher:
++        return AppLauncher(
++            start_menu_dirs=self.directories,
++            builtins=builtins,
++            environ={},
++            store_families={},
++        )
++
++
++class StartMenuIndexTests(LauncherFixture):
++    def test_indexes_both_start_menus(self):
++        names = {app["name"] for app in self.launcher().list_apps()}
++        self.assertIn("WhatsApp", names)
++        self.assertIn("Photos Legacy", names)
++        self.assertIn("Microsoft Word", names)
++        self.assertIn("Calculator", names)
++
++    def test_skips_uninstallers(self):
++        names = {app["name"] for app in self.launcher().list_apps()}
++        self.assertNotIn("Uninstall WhatsApp", names)
++
++    def test_ids_are_stable_across_indexes(self):
++        first = {app["name"]: app["id"] for app in self.launcher().list_apps()}
++        second = {app["name"]: app["id"] for app in self.launcher().list_apps()}
++        self.assertEqual(first, second)
++        self.assertTrue(all(app_id.startswith("app-") for app_id in first.values()))
++
++    def test_list_does_not_expose_paths(self):
++        app = next(item for item in self.launcher().list_apps() if item["name"] == "WhatsApp")
++        self.assertEqual(set(app), {"id", "name", "source", "kind"})
++
++    def test_normalize_handles_diacritics_and_letter_shapes(self):
++        self.assertEqual(normalize("وَاتْسَاب"), "واتساب")
++        self.assertEqual(normalize("أحمد"), "احمد")
++        self.assertEqual(normalize("WhatsApp Desktop!"), "whatsapp desktop")
++        self.assertEqual(normalize("ــواتساب"), "واتساب")
++
++
++class MatchTests(LauncherFixture):
++    def test_matches_english_name(self):
++        result = self.launcher().resolve("WhatsApp")
++        self.assertEqual(result.status, "matched")
++        self.assertEqual(result.app.name, "WhatsApp")
++
++    def test_is_case_insensitive(self):
++        self.assertEqual(self.launcher().resolve("whatsapp").status, "matched")
++        self.assertEqual(self.launcher().resolve("WHATSAPP").status, "matched")
++
++    def test_matches_arabic_alias(self):
++        for spoken in ("واتساب", "وَاتْسَاب", "الواتساب", "واتس اب", "وتساب"):
++            with self.subTest(spoken=spoken):
++                result = self.launcher().resolve(spoken)
++                self.assertEqual(result.status, "matched", spoken)
++                self.assertEqual(result.app.name, "WhatsApp")
++
++    def test_matches_arabic_alias_for_english_only_shortcut(self):
++        self.assertEqual(self.launcher().resolve("وورد").app.name, "Microsoft Word")
++
++    def test_ignores_filler_words(self):
++        for spoken in ("افتح لي واتساب", "شغل برنامج الواتساب", "open whatsapp please", "open the app whatsapp"):
++            with self.subTest(spoken=spoken):
++                self.assertEqual(self.launcher().resolve(spoken).app.name, "WhatsApp", spoken)
++
++    def test_matches_partial_names(self):
++        self.assertEqual(self.launcher().resolve("chrome").app.name, "Google Chrome")
++        self.assertEqual(self.launcher().resolve("visual studio").app.name, "Visual Studio Code")
++        self.assertEqual(self.launcher().resolve("word").app.name, "Microsoft Word")
++
++    def test_exact_name_beats_prefix(self):
++        result = self.launcher().resolve("Photos")
++        self.assertEqual(result.status, "matched")
++        self.assertEqual(result.app.name, "Photos")
++
++    def test_ambiguous_name_returns_candidates(self):
++        result = self.launcher().resolve("photo")
++        self.assertEqual(result.status, "ambiguous")
++        names = {candidate["name"] for candidate in result.candidates}
++        self.assertEqual(names, {"Photos", "Photos Legacy"})
++
++    def test_ambiguous_preview_raises_with_candidates(self):
++        with self.assertRaises(AmbiguousAppError) as raised:
++            self.launcher().preview("photo")
++        self.assertEqual(len(raised.exception.candidates), 2)
++
++    def test_unknown_app_is_not_found(self):
++        result = self.launcher().resolve("some program that is not installed")
++        self.assertEqual(result.status, "not_found")
++        with self.assertRaises(AppNotFoundError):
++            self.launcher().preview("some program that is not installed")
++
++    def test_path_like_names_never_match(self):
++        for spoken in (r"C:\Windows\System32\cmd.exe", "../../../bin/sh", "cmd.exe /c whoami"):
++            with self.subTest(spoken=spoken):
++                self.assertEqual(self.launcher().resolve(spoken).status, "not_found", spoken)
++
++    def test_resolve_by_stable_id(self):
++        app = next(item for item in self.launcher().list_apps() if item["name"] == "WhatsApp")
++        result = self.launcher().resolve(app["id"])
++        self.assertEqual(result.status, "matched")
++        self.assertEqual(result.app.id, app["id"])
++
++
++class PreviewTokenTests(LauncherFixture):
++    def test_preview_does_not_launch(self):
++        with patch("jarvis.apps.service._open_target") as opener, patch(
++            "jarvis.apps.service.subprocess.Popen"
++        ) as popen:
++            preview = self.launcher().preview("whatsapp")
++        opener.assert_not_called()
++        popen.assert_not_called()
++        self.assertTrue(preview["requires_confirmation"])
++        self.assertEqual(preview["app"]["name"], "WhatsApp")
++        self.assertEqual(preview["expires_in_seconds"], AppLauncher.PREVIEW_TTL_SECONDS)
++
++    def test_requires_confirmation_flag(self):
++        launcher = self.launcher()
++        preview = launcher.preview("whatsapp")
++        with self.assertRaises(PermissionError):
++            launcher.execute(preview["preview_id"], confirmed=False)
++        # The token survives a refused confirmation and can still be spent once.
++        with patch("jarvis.apps.service._open_target"):
++            self.assertEqual(launcher.execute(preview["preview_id"], confirmed=True)["status"], "launched")
++
++    def test_preview_is_single_use(self):
++        launcher = self.launcher()
++        preview = launcher.preview("whatsapp")
++        with patch("jarvis.apps.service._open_target") as opener:
++            launcher.execute(preview["preview_id"], confirmed=True)
++            opener.assert_called_once()
++            with self.assertRaises(PermissionError):
++                launcher.execute(preview["preview_id"], confirmed=True)
++
++    def test_expired_preview_is_rejected(self):
++        launcher = self.launcher()
++        launcher.PREVIEW_TTL_SECONDS = 0
++        preview = launcher.preview("whatsapp")
++        with patch("jarvis.apps.service._open_target") as opener:
++            with self.assertRaises(PermissionError):
++                launcher.execute(preview["preview_id"], confirmed=True)
++        opener.assert_not_called()
++
++    def test_unknown_token_is_rejected(self):
++        with self.assertRaises(PermissionError):
++            self.launcher().execute("x" * 40, confirmed=True)
++
++    def test_cancel_invalidates_token(self):
++        launcher = self.launcher()
++        preview = launcher.preview("whatsapp")
++        self.assertTrue(launcher.cancel(preview["preview_id"]))
++        self.assertFalse(launcher.cancel(preview["preview_id"]))
++        with self.assertRaises(PermissionError):
++            launcher.execute(preview["preview_id"], confirmed=True)
++
++
++class LaunchSafetyTests(LauncherFixture):
++    def test_shortcut_launch_goes_through_windows_shell_open(self):
++        launcher = self.launcher()
++        preview = launcher.preview("whatsapp")
++        with patch("jarvis.apps.service._open_target") as opener:
++            result = launcher.execute(preview["preview_id"], confirmed=True)
++        expected = str(self.user_menu / "WhatsApp.lnk")
++        opener.assert_called_once_with(expected)
++        self.assertTrue(result["completed"])
++        self.assertEqual(result["app"]["name"], "WhatsApp")
++
++    def test_shortcut_outside_start_menu_is_rejected(self):
++        outside = touch(self.root / "Elsewhere" / "Evil.lnk")
++        entry = make_entry(name="Evil", source="start_menu_user", kind="shortcut", target=str(outside))
++        with self.assertRaises(AppLaunchError):
++            self.launcher().validate(entry)
++
++    def test_executable_outside_builtin_map_is_rejected(self):
++        entry = make_entry(name="Shell", source="builtin", kind="executable", target="/bin/sh")
++        with self.assertRaises(AppLaunchError):
++            self.launcher().validate(entry)
++
++    def test_aumid_outside_builtin_map_is_rejected(self):
++        entry = make_entry(name="Store", source="builtin", kind="aumid", target="Unknown.Package_x!App")
++        with self.assertRaises(AppLaunchError):
++            self.launcher().validate(entry)
++
++    def test_builtin_executable_launches_without_shell(self):
++        executable = touch(self.root / "Apps" / "FakeApp.exe")
++        builtin = BuiltinApp(key="fakeapp", name="Fake App", aliases=("فيك اب",), executables=(str(executable),))
++        launcher = self.launcher(builtins=(builtin,))
++        preview = launcher.preview("فيك اب")
++        self.assertEqual(preview["app"]["kind"], "executable")
++
++        process = MagicMock(pid=777)
++        with patch("jarvis.apps.service.subprocess.Popen", return_value=process) as popen:
++            result = launcher.execute(preview["preview_id"], confirmed=True)
++
++        args, kwargs = popen.call_args
++        self.assertEqual(args[0], [str(executable)])
++        self.assertFalse(kwargs["shell"])
++        self.assertEqual(result["process_id"], 777)
++        self.assertEqual(result["status"], "launched")
++
++
++class PendingPreviewTests(unittest.TestCase):
++    def test_take_returns_the_preview_once(self):
++        pending = PendingAppPreviews()
++        pending.remember("conv-a", "token-1")
++        self.assertEqual(pending.take("conv-a"), "token-1")
++        self.assertIsNone(pending.take("conv-a"))
++
++    def test_conversations_are_isolated(self):
++        pending = PendingAppPreviews()
++        pending.remember("conv-a", "token-a")
++        pending.remember("conv-b", "token-b")
++        self.assertEqual(pending.take("conv-b"), "token-b")
++        self.assertEqual(pending.take("conv-a"), "token-a")
++
++    def test_expired_entry_is_forgotten(self):
++        pending = PendingAppPreviews(ttl_seconds=0)
++        pending.remember("conv-a", "token-1")
++        self.assertIsNone(pending.take("conv-a"))
++
++    def test_clear_removes_the_entry(self):
++        pending = PendingAppPreviews()
++        pending.remember("conv-a", "token-1")
++        pending.clear("conv-a")
++        self.assertIsNone(pending.take("conv-a"))
++
++    def test_oldest_entry_is_dropped_when_full(self):
++        pending = PendingAppPreviews(max_entries=2)
++        pending.remember("conv-a", "token-a")
++        pending.remember("conv-b", "token-b")
++        pending.remember("conv-c", "token-c")
++        self.assertIsNone(pending.take("conv-a"))
++        self.assertEqual(pending.take("conv-c"), "token-c")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_assistant.py b/tests/test_assistant.py
+new file mode 100644
+index 0000000..89acd08
+--- /dev/null
++++ b/tests/test_assistant.py
+@@ -0,0 +1,195 @@
++import unittest
++
++from pydantic import ValidationError
++
++from jarvis.intelligence.assistant import (
++    AssistantBrain,
++    AssistantTurn,
++    app_name_from_request,
++    describe_action,
++    is_arabic,
++    is_cancellation,
++    is_confirmation,
++)
++
++
++class FakeProvider:
++    def __init__(self, payload):
++        self.payload = payload
++        self.messages = []
++        self.schema = {}
++        self.options = {}
++
++    def structured_chat(self, messages, schema, options=None):
++        self.messages = messages
++        self.schema = schema
++        self.options = options or {}
++        return self.payload
++
++
++class SystemPromptTests(unittest.TestCase):
++    def setUp(self):
++        self.prompt = AssistantBrain.system_prompt()
++
++    def test_states_what_jarvis_can_do(self):
++        for tool in (
++            "open_app",
++            "list_apps",
++            "terminal_action",
++            "web_search",
++            "web_research",
++            "file_search",
++            "file_read",
++            "screen_capture",
++            "screen_analyze",
++            "screen_elements",
++        ):
++            with self.subTest(tool=tool):
++                self.assertIn(tool, self.prompt)
++
++    def test_states_what_is_not_built(self):
++        lowered = self.prompt.lower()
++        self.assertIn("what you cannot do yet", lowered)
++        self.assertIn("run arbitrary shell", lowered)
++
++    def test_asks_for_short_egyptian_arabic_answers(self):
++        lowered = self.prompt.lower()
++        self.assertIn("two or three sentences", lowered)
++        self.assertIn("egyptian arabic", lowered)
++        self.assertIn("as an ai", lowered)
++
++    def test_forbids_false_claims_and_requires_structured_tool_request(self):
++        lowered = self.prompt.lower()
++        self.assertIn("never claim you opened", lowered)
++        self.assertIn("tool_argument", lowered)
++        self.assertIn("return only json", lowered)
++
++
++class AssistantTurnTests(unittest.TestCase):
++    def test_rejects_unknown_tool(self):
++        with self.assertRaises(ValidationError):
++            AssistantTurn(reply="ok", tool="delete_everything")
++
++    def test_accepts_tool_request(self):
++        turn = AssistantTurn(reply="بفتحه.", tool="open_app", tool_argument="واتساب")
++        self.assertEqual(turn.tool, "open_app")
++
++
++class RespondTests(unittest.TestCase):
++    def test_uses_schema_constrained_output(self):
++        provider = FakeProvider({"reply": "تمام.", "tool": "open_app", "tool_argument": "واتساب"})
++        result = AssistantBrain(provider).respond("افتح واتساب")
++        self.assertEqual(result["tool"], "open_app")
++        self.assertEqual(result["tool_argument"], "واتساب")
++        self.assertIn("properties", provider.schema)
++        self.assertEqual(provider.messages[0]["role"], "system")
++        self.assertIn("open_app", provider.messages[0]["content"])
++        self.assertEqual(provider.messages[-1]["content"], "افتح واتساب")
++
++    def test_history_is_passed_through(self):
++        provider = FakeProvider({"reply": "أيوه.", "tool": "none", "tool_argument": ""})
++        AssistantBrain(provider).respond(
++            "وماذا بعد؟",
++            history=[{"role": "user", "content": "أهلاً"}, {"role": "system", "content": "ignored"}],
++        )
++        roles = [message["role"] for message in provider.messages]
++        self.assertEqual(roles, ["system", "user", "user"])
++
++    def test_missing_argument_downgrades_tool_request(self):
++        provider = FakeProvider({"reply": "أي برنامج؟", "tool": "open_app", "tool_argument": "   "})
++        result = AssistantBrain(provider).respond("افتح حاجة")
++        self.assertEqual(result["tool"], "none")
++        self.assertEqual(result["tool_argument"], "")
++
++    def test_invalid_payload_raises_value_error(self):
++        provider = FakeProvider({"reply": "", "tool": "none", "tool_argument": ""})
++        with self.assertRaises(ValueError):
++            AssistantBrain(provider).respond("hi")
++
++
++class DirectAppRequestTests(unittest.TestCase):
++    def test_extracts_arabic_app_request(self):
++        self.assertEqual(app_name_from_request("افتح واتساب"), "واتساب")
++        self.assertEqual(app_name_from_request("شغل تليجرام"), "تليجرام")
++        self.assertEqual(app_name_from_request("افتح لي كروم"), "لي كروم")
++
++    def test_extracts_english_app_request(self):
++        self.assertEqual(app_name_from_request("open whatsapp"), "whatsapp")
++        self.assertEqual(app_name_from_request("Open Chrome"), "chrome")
++        self.assertEqual(app_name_from_request("launch spotify"), "spotify")
++
++    def test_ignores_ordinary_sentences(self):
++        for message in ("ازيك", "افتح", "whatsapp", "النت فصل عندي", ""):
++            with self.subTest(message=message):
++                self.assertIsNone(app_name_from_request(message))
++
++
++class SpokenAnswerTests(unittest.TestCase):
++    def test_recognises_arabic_and_english_yes(self):
++        for spoken in ("أيوه", "ايوه", "ايوه افتحه", "تمام", "تمام يا جارفيس", "يلا", "yes", "ok", "open it"):
++            with self.subTest(spoken=spoken):
++                self.assertTrue(is_confirmation(spoken), spoken)
++
++    def test_recognises_arabic_and_english_no(self):
++        for spoken in ("لا", "لأ", "بلاش", "إلغاء", "no", "cancel", "never mind"):
++            with self.subTest(spoken=spoken):
++                self.assertTrue(is_cancellation(spoken), spoken)
++
++    def test_a_new_request_is_not_a_yes(self):
++        for spoken in ("افتح واتساب", "open whatsapp", "وريني الملفات", "أيوه بس افتح تليجرام"):
++            with self.subTest(spoken=spoken):
++                self.assertFalse(is_confirmation(spoken), spoken)
++
++    def test_empty_message_is_not_an_answer(self):
++        self.assertFalse(is_confirmation(""))
++        self.assertFalse(is_cancellation(""))
++
++
++class DescribeActionTests(unittest.TestCase):
++    def test_detects_arabic(self):
++        self.assertTrue(is_arabic("افتح واتساب"))
++        self.assertFalse(is_arabic("open whatsapp"))
++
++    def test_confirmation_required_arabic(self):
++        text = describe_action(
++            {"status": "confirmation_required", "app": {"name": "WhatsApp"}}, "افتح واتساب"
++        )
++        self.assertIn("تأكيد", text)
++        self.assertIn("WhatsApp", text)
++
++    def test_confirmation_required_english(self):
++        text = describe_action(
++            {"status": "confirmation_required", "app": {"name": "WhatsApp"}}, "open whatsapp"
++        )
++        self.assertIn("confirmation", text.lower())
++
++    def test_ambiguous_lists_candidates(self):
++        text = describe_action(
++            {
++                "status": "ambiguous",
++                "candidates": [{"name": "Photos"}, {"name": "Photos Legacy"}],
++            },
++            "open photos",
++        )
++        self.assertIn("Photos Legacy", text)
++
++    def test_not_found_says_so(self):
++        text = describe_action({"status": "not_found", "query": "foo"}, "open foo")
++        self.assertIn("foo", text)
++        self.assertIn("could not find", text.lower())
++
++    def test_list_apps_reports_count(self):
++        text = describe_action({"status": "completed", "tool": "list_apps", "count": 12}, "list apps")
++        self.assertIn("12", text)
++
++    def test_cancelled_and_expired_are_explicit(self):
++        self.assertIn("مش هفتحه", describe_action({"status": "cancelled"}, "أيوه"))
++        self.assertIn("expired", describe_action({"status": "expired"}, "yes"))
++
++    def test_unwired_tool_never_claims_success(self):
++        text = describe_action({"status": "not_executed", "tool": "web_search"}, "search the web")
++        self.assertIn("not wired to chat", text.lower())
++
++
++if __name__ == "__main__":
++    unittest.main()

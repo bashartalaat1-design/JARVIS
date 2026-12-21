@@ -101,3 +101,30 @@ class TerminalExecuteRequest(BaseModel):
 
 class TerminalCancelRequest(BaseModel):
     preview_id: str = Field(min_length=20, max_length=100)
+
+
+class AppOpenRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class AppConfirmRequest(BaseModel):
+    preview_id: str = Field(min_length=20, max_length=100)
+    confirmed: bool = False
+
+
+class AppCancelRequest(BaseModel):
+    preview_id: str = Field(min_length=20, max_length=100)
+
+
+class WhatsAppOpenChatRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class WhatsAppSendPreviewRequest(BaseModel):
+    chat: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class WhatsAppSendConfirmRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
+    confirmed: bool = False
