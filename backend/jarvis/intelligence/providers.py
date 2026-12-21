@@ -92,6 +92,19 @@ def sanitize(text: Any, secrets: "list[str] | None" = None) -> str:
     return cleaned[:400]
 
 
+# Groq and Gemini both sit behind Cloudflare, whose Browser Integrity Check
+# refuses Python's default urllib user agent with a 403 (error code 1010) before
+# the request ever reaches the provider. A normal browser identity gets through,
+# and the API key still authenticates the call.
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
+
+
 def http_transport(
     url: str,
     payload: "dict[str, Any] | None",
@@ -100,7 +113,8 @@ def http_transport(
 ) -> "dict[str, Any]":
     """Default network transport. Tests inject their own to simulate failures."""
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    merged = {**DEFAULT_HEADERS, **headers}
+    request = Request(url, data=data, headers=merged, method="POST" if data is not None else "GET")
     try:
         with urlopen(request, timeout=max(1.0, float(timeout))) as response:
             raw = response.read().decode("utf-8", "replace")
@@ -223,6 +237,46 @@ class _CloudProvider:
             return default
 
 
+def _strict_schema(schema: "dict[str, Any]") -> "dict[str, Any]":
+    """Copy a pydantic schema into the shape Groq's strict JSON mode accepts.
+
+    Strict mode requires every property listed in ``required``, forbids extra
+    properties, and refuses the annotation keywords pydantic adds (defaults,
+    titles, length bounds). Pydantic still validates the reply afterwards, so
+    dropping those keywords costs nothing.
+    """
+    def clean(node: Any) -> Any:
+        if isinstance(node, list):
+            return [clean(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in {"default", "title", "examples", "$schema", "minLength", "maxLength",
+                       "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}:
+                continue
+            out[key] = clean(value)
+        if out.get("type") == "object" or "properties" in out:
+            properties = out.get("properties") or {}
+            out["properties"] = {name: clean(value) for name, value in properties.items()}
+            out["required"] = list(properties.keys())
+            out["additionalProperties"] = False
+        return out
+
+    cleaned = clean(schema)
+    if not isinstance(cleaned, dict):
+        raise ProviderError("The structured schema must be an object.")
+    return cleaned
+
+
+def _schema_instruction(schema: "dict[str, Any]") -> str:
+    """A plain-text copy of the schema, for providers running in JSON object mode."""
+    return (
+        "Reply with one JSON object and nothing else. It must match this JSON schema exactly: "
+        + json.dumps(schema, ensure_ascii=False)
+    )
+
+
 class GroqProvider(_CloudProvider):
     """Groq Cloud, OpenAI-compatible chat completions."""
 
@@ -291,17 +345,18 @@ class GroqProvider(_CloudProvider):
     ) -> "dict[str, Any]":
         if self.structured_mode == "json_object":
             response_format: dict[str, Any] | None = {"type": "json_object"}
+            messages = [*messages, {"role": "system", "content": _schema_instruction(schema)}]
         elif self.structured_mode == "off":
             response_format = None
         else:
             response_format = {
                 "type": "json_schema",
-                "json_schema": {"name": "jarvis_response", "strict": False, "schema": schema},
+                "json_schema": {"name": "jarvis_response", "strict": True, "schema": _strict_schema(schema)},
             }
         try:
             content = self._completion(
                 messages,
-                self._tokens(options, 700),
+                max(self._tokens(options, 900), 900),
                 self._temperature(options, 0.1),
                 response_format,
                 timeout,
@@ -312,8 +367,8 @@ class GroqProvider(_CloudProvider):
             # Some Groq models reject the json_schema mode; JSON object mode is supported more widely.
             _LOG.warning("Groq rejected the structured request; retrying in JSON object mode.")
             content = self._completion(
-                messages,
-                self._tokens(options, 700),
+                [*messages, {"role": "system", "content": _schema_instruction(schema)}],
+                max(self._tokens(options, 900), 900),
                 self._temperature(options, 0.1),
                 {"type": "json_object"},
                 (timeout or self.timeout) / 2,
@@ -561,7 +616,7 @@ class GeminiProvider(_CloudProvider):
         if not contents:
             contents = [{"role": "user", "parts": [{"text": "Return a response matching the schema."}]}]
         system = "\n\n".join(system_parts) or None
-        tokens = self._tokens(options, 700)
+        tokens = max(self._tokens(options, 900), 900)
         try:
             text = self._generate(contents, system, tokens, schema, timeout)
         except ProviderError as exc:

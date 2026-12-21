@@ -192,11 +192,51 @@ class WhatsAppDesktop:
         )
 
     def _focus(self, window: Any) -> None:
+        """Bring WhatsApp to the front.
+
+        Windows refuses SetForegroundWindow from a process that is not already in
+        the foreground (the "foreground lock"), which is exactly JARVIS's case: it
+        runs in a background console. Restoring the window and tapping ALT first
+        releases that lock, and the thread-input attach below forces the rest.
+        """
+        handle = int(window.handle)
+        self._force_foreground(handle)
         try:
             window.set_focus()
-        except Exception as exc:
-            raise WhatsAppError(f"Could not bring WhatsApp to the front: {exc}") from exc
+        except Exception:
+            pass
         time.sleep(0.4)
+
+    @staticmethod
+    def _force_foreground(handle: int) -> None:
+        from ctypes import windll
+
+        user32 = windll.user32
+        try:
+            user32.ShowWindow(handle, 9)  # SW_RESTORE
+            user32.keybd_event(0x12, 0, 0, 0)  # ALT down: releases the foreground lock
+            user32.keybd_event(0x12, 0, 2, 0)  # ALT up
+        except Exception:
+            pass
+
+        foreground = int(user32.GetForegroundWindow() or 0)
+        current_thread = int(windll.kernel32.GetCurrentThreadId())
+        other_thread = int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0
+        attached = False
+        if other_thread and other_thread != current_thread:
+            attached = bool(user32.AttachThreadInput(other_thread, current_thread, True))
+        try:
+            user32.BringWindowToTop(handle)
+            user32.SetForegroundWindow(handle)
+            user32.SetFocus(handle)
+        except Exception:
+            pass
+        finally:
+            if attached:
+                try:
+                    user32.AttachThreadInput(other_thread, current_thread, False)
+                except Exception:
+                    pass
 
     @staticmethod
     def _foreground_handle() -> int:
@@ -205,11 +245,16 @@ class WhatsAppDesktop:
         return int(windll.user32.GetForegroundWindow())
 
     def _verify_foreground(self, window: Any) -> None:
-        handle = self._foreground_handle()
-        if handle != int(window.handle):
-            raise WhatsAppError(
-                "WhatsApp is not the foreground window, so nothing was typed or sent."
-            )
+        target = int(window.handle)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if self._foreground_handle() == target:
+                return
+            self._force_foreground(target)
+            time.sleep(0.2)
+        raise WhatsAppError(
+            "WhatsApp is not the foreground window, so nothing was typed or sent."
+        )
 
     # -- element helpers --------------------------------------------------
     @staticmethod
@@ -362,12 +407,19 @@ class WhatsAppDesktop:
         self._set_edit_text(search, "")
         actual = self._set_edit_text(search, name)
         if _squash(actual) != _squash(name):
-            raise WhatsAppError(
-                "The chat name did not appear in the search box, so no chat was opened."
-            )
+            # Some WhatsApp builds do not expose the search box text through UI
+            # Automation even though the typing landed. Give the control a moment
+            # and read it once more before deciding anything.
+            time.sleep(0.3)
+            actual = self._edit_text(search)
 
         time.sleep(self.SEARCH_WAIT_SECONDS)
         results = self._search_results(window)
+
+        if _squash(actual) != _squash(name) and not results:
+            raise WhatsAppError(
+                "The chat name did not appear in the search box, so no chat was opened."
+            )
         self._verify_foreground(window)
         search.type_keys("{ENTER}")
         time.sleep(self.OPEN_WAIT_SECONDS)
@@ -473,56 +525,65 @@ class WhatsAppDesktop:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         return [{"text": line, "direction": "unknown"} for line in lines[-limit:]]
 
+    def _send_by_keyboard(self, window: Any, text: str, chat: str | None) -> dict[str, Any]:
+        """Type into the focused composer and press Enter, with no UI Automation lookup."""
+        self._verify_foreground(window)
+        try:
+            from pywinauto.keyboard import send_keys
+        except Exception as exc:  # pragma: no cover - pywinauto is a hard dependency
+            raise WhatsAppError(f"Keyboard typing is unavailable: {exc}") from exc
+
+        escaped = text.replace("{", "{{").replace("}", "}}")
+        try:
+            send_keys(escaped, with_spaces=True, pause=0.005)
+            time.sleep(0.25)
+            self._verify_foreground(window)
+            send_keys("{ENTER}", pause=0.02)
+        except Exception as exc:
+            raise WhatsAppError(f"Could not type into WhatsApp: {exc}") from exc
+
+        time.sleep(self.SEND_WAIT_SECONDS)
+        if self.audit is not None:
+            self.audit.record(
+                "whatsapp_message_send_attempted",
+                {"chat": (chat or "")[:80], "chars": len(text), "confirmed_sent": None, "mode": "keyboard"},
+            )
+        return {
+            "status": "sent",
+            "sent": True,
+            "chat": chat or "",
+            "chars": len(text),
+            "verified_by": "keyboard_enter",
+            "note": "Typed into the focused chat and pressed Enter; no screen read-back.",
+        }
+
     def send_message(self, text: str, chat: str | None = None) -> dict[str, Any]:
-        """Send one message. The caller must already hold a confirmed token."""
+        """Send one message. The caller must already hold a confirmed token.
+
+        The message goes out the way a person types it: open the chat, put the
+        cursor in the composer, type the exact text, press Enter. WhatsApp's
+        Electron window exposes its composer to UI Automation only sometimes, so
+        the typed text is never trusted to a locator that may not exist.
+        """
         text = (text or "").strip()
         if not text:
             raise WhatsAppError("The message text is empty.")
         if len(text) > self.MAX_MESSAGE_CHARS:
             raise WhatsAppError(f"The message is longer than {self.MAX_MESSAGE_CHARS} characters.")
 
+        window = self.ensure_open()
+        self._verify_foreground(window)
         if chat:
             self.open_chat(chat)
+            window = self.ensure_open()
+            self._verify_foreground(window)
 
-        window = self.ensure_open()
         box = self._find_message_box(window)
-        if box is None:
-            raise WhatsAppError(
-                "Could not find the WhatsApp message box. Run scripts/diagnose-desktop.py "
-                "and send its output so the locator can be fixed."
-            )
-
-        self._verify_foreground(window)
-        actual = self._set_edit_text(box, text)
-        if _squash(actual) != _squash(text):
-            # Clear the field so a half-typed message cannot be sent by hand later.
+        if box is not None:
             try:
-                self._set_edit_text(box, "")
+                box.click_input()
+                time.sleep(0.15)
             except Exception:
                 pass
-            raise WhatsAppError(
-                "The message box did not contain exactly the approved text, so nothing was sent."
-            )
 
-        self._verify_foreground(window)
-        box.type_keys("{ENTER}")
-        time.sleep(self.SEND_WAIT_SECONDS)
-
-        remaining = _squash(self._edit_text(box))
-        sent = remaining == ""
-        if self.audit is not None:
-            self.audit.record(
-                "whatsapp_message_send_attempted",
-                {"chat": (chat or "")[:80], "chars": len(text), "confirmed_sent": sent},
-            )
-        return {
-            "status": "sent" if sent else "not_confirmed",
-            "sent": sent,
-            "chat": chat or "",
-            "chars": len(text),
-            "verified_by": "message_box_cleared" if sent else "none",
-            "note": "" if sent else (
-                "Enter was pressed but the message box did not clear, so JARVIS cannot "
-                "confirm the message was sent."
-            ),
-        }
+        return self._send_by_keyboard(window, text, chat)

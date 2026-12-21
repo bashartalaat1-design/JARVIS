@@ -1,14 +1,19 @@
-"""The chat brain: one short reply, optionally one structured tool request.
+"""The chat brain: one short reply, and the tools that answer it needs.
 
 The model never executes anything. It answers in two or three sentences and, when
 the request maps to a real tool, names that tool so the backend can run it through
-the same preview/confirm path the panels use.
+the same preview/confirm path the panels use. A request that needs more than one
+action ("افتح وورد واكتب ...") comes back as a short ``steps`` plan instead, which
+``jarvis.intelligence.steps`` runs in order under the same boundary. The single
+``tool`` fields stay exactly as they were for a one-action request, so nothing
+that read this turn before has to change.
 
 The tool list covers every feature that is wired to the backend: the app launcher,
 the terminal allowlist, web research, approved-folder files, screen inspection, the
-WhatsApp desktop controller and Windows notifications. The prompt itself lives in
-``jarvis.intelligence.prompts`` so the cloud providers, the desktop router and this
-module all send the same text.
+WhatsApp desktop controller, Windows notifications, and the keyboard and mouse
+(``jarvis.screen.input``), which is what lets JARVIS actually operate the PC. The
+prompt itself lives in ``jarvis.intelligence.prompts`` so the cloud providers, the
+desktop router and this module all send the same text.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from jarvis.intelligence.ollama_provider import OllamaProvider, OllamaUnavailable
 from jarvis.intelligence.prompts import build_system_prompt
+from jarvis.intelligence.steps import MAX_STEPS
 
 ToolName = Literal[
     "none",
@@ -37,12 +43,42 @@ ToolName = Literal[
     "whatsapp_open_chat",
     "whatsapp_read_messages",
     "whatsapp_send_message",
+    # Real keyboard and mouse control: these run immediately, no confirmation.
+    "type_text",
+    "press_keys",
+    "click_at",
+    "scroll",
+    "drag",
+    "cursor_position",
 ]
 
-TOOLS_NEEDING_ARGUMENT = {"open_app", "terminal_action", "web_search", "web_research", "file_search", "file_read"}
+TOOLS_NEEDING_ARGUMENT = {
+    "open_app",
+    "terminal_action",
+    "web_search",
+    "web_research",
+    "file_search",
+    "file_read",
+    "press_keys",
+    "click_at",
+    "scroll",
+    "drag",
+}
 TOOLS_NEEDING_CHAT = {"whatsapp_open_chat", "whatsapp_send_message"}
+# The text to type goes in "text" (up to 2000 characters), not in the 120
+# character "tool_argument"; either one counts as a target.
+TOOLS_NEEDING_TEXT = {"type_text"}
 
 SYSTEM_PROMPT = build_system_prompt()
+
+
+class PlanStep(BaseModel):
+    """One step of a plan: the same fields a single tool request carries."""
+
+    tool: ToolName = "none"
+    tool_argument: str = Field(default="", max_length=120)
+    chat: str = Field(default="", max_length=120)
+    text: str = Field(default="", max_length=2000)
 
 
 class AssistantTurn(BaseModel):
@@ -51,6 +87,45 @@ class AssistantTurn(BaseModel):
     tool_argument: str = Field(default="", max_length=120)
     chat: str = Field(default="", max_length=120)
     text: str = Field(default="", max_length=2000)
+    # A short plan for a request that needs more than one action. Empty for the
+    # ordinary one-tool turn, which keeps working exactly as it did.
+    steps: list[PlanStep] = Field(default_factory=list)
+
+
+def clean_steps(steps: list[PlanStep]) -> list[dict[str, Any]]:
+    """The steps that can actually run, in order, capped at ``MAX_STEPS``.
+
+    A step with no tool, or a tool with nothing to act on, is dropped rather than
+    failing the whole turn: the model fumbling one step should not cost him the
+    ones that were fine. An empty result means the turn is a single-tool turn.
+    """
+    kept: list[dict[str, Any]] = []
+    for step in steps:
+        tool = str(step.tool or "none")
+        argument = str(step.tool_argument or "").strip()
+        chat = str(step.chat or "").strip()
+        text = str(step.text or "").strip()
+        if tool == "none":
+            continue
+        if tool in TOOLS_NEEDING_ARGUMENT and not argument:
+            continue
+        if tool in TOOLS_NEEDING_TEXT and not (text or argument):
+            continue
+        if tool in TOOLS_NEEDING_CHAT and not chat:
+            continue
+        if tool == "whatsapp_send_message" and not text:
+            continue
+        kept.append(
+            {
+                "tool": tool,
+                "tool_argument": argument[:120],
+                "chat": chat[:120],
+                "text": text[:2000],
+            }
+        )
+        if len(kept) >= MAX_STEPS:
+            break
+    return kept
 
 
 class AssistantBrain:
@@ -74,13 +149,16 @@ class AssistantBrain:
             raw = self.provider.structured_chat(
                 messages=messages,
                 schema=AssistantTurn.model_json_schema(),
-                options={"num_ctx": 4096, "num_predict": 220, "temperature": 0.3},
+                # A plan of up to four steps needs a little more room than one
+                # tool request; a plain answer still stops at two or three lines.
+                options={"num_ctx": 4096, "num_predict": 420, "temperature": 0.3},
             )
             turn = AssistantTurn.model_validate(raw)
         except (OllamaUnavailable, ValidationError, ValueError, TypeError) as exc:
             raise ValueError(f"Could not produce a valid reply: {exc}") from exc
 
         data = turn.model_dump()
+        data["steps"] = clean_steps(turn.steps)
         argument = str(data.get("tool_argument") or "").strip()
         chat = str(data.get("chat") or "").strip()
         text = str(data.get("text") or "").strip()
@@ -89,6 +167,10 @@ class AssistantBrain:
             argument, chat, text = "", "", ""
         elif data["tool"] in TOOLS_NEEDING_ARGUMENT and not argument:
             # No target means there is nothing to run; fall back to a plain answer.
+            data["tool"] = "none"
+            chat, text = "", ""
+        elif data["tool"] in TOOLS_NEEDING_TEXT and not (text or argument):
+            # Nothing to type is nothing to run; fall back to a plain answer.
             data["tool"] = "none"
             chat, text = "", ""
         elif data["tool"] in TOOLS_NEEDING_CHAT and not chat:

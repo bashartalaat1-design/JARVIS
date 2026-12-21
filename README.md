@@ -41,7 +41,7 @@ Open http://127.0.0.1:5173.
 - `POST /api/screen/click/execute` — perform the exact click after explicit confirmation.
 - `POST /api/screen/click/cancel` — invalidate an unconsumed click preview.
 - `GET /api/ai/status` — Ollama connectivity and installed models.
-- `POST /api/chat` — local bilingual chat with persistent conversation memory.
+- `POST /api/chat` — local bilingual chat with persistent conversation memory. One request can run a short plan of up to four tools in order; the response carries a `steps` array of `{index, tool, status, executed}` and a `plan_status` of `completed`, `awaiting_confirmation`, `refused`, `failed` or `cancelled`. A confirm-tier step stops the plan and resumes when the next message is a yes.
 - `POST /api/planner/plan` — validated plan-only task planning.
 - `POST /api/voice/speak` — optional online neural speech.
 - `POST /api/web/search`, `/api/web/read`, `/api/web/research` — read-only public web search, page extraction, and cited research.

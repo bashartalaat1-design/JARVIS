@@ -60,6 +60,16 @@ ACTION_TIERS: dict[str, ActionTier] = {
     "screen.inspect": ActionTier.AUTO,
     "screen.capture": ActionTier.AUTO,
     "terminal.diagnostic": ActionTier.AUTO,
+    # Typing, clicking, hotkeys, scrolling and dragging are how JARVIS uses the
+    # machine the way the user does: nothing leaves the PC, the user can see it
+    # happen, and the pointer and the keyboard belong to him anyway. So they run
+    # and are reported, without a confirmation prompt.
+    "input.type": ActionTier.AUTO,
+    "input.keys": ActionTier.AUTO,
+    "input.click": ActionTier.AUTO,
+    "input.scroll": ActionTier.AUTO,
+    "input.drag": ActionTier.AUTO,
+    "input.pointer": ActionTier.AUTO,
     # ---- CONFIRM: anything that leaves the machine or speaks as the user ---
     "whatsapp.send_message": ActionTier.CONFIRM,
     "email.send": ActionTier.CONFIRM,
@@ -77,6 +87,12 @@ ACTION_TIERS: dict[str, ActionTier] = {
     "whatsapp.bulk_send": ActionTier.NEVER,
     "whatsapp.auto_reply": ActionTier.NEVER,
     "whatsapp.delete_message": ActionTier.NEVER,
+    # The two places input must never be sent, whatever the user or the model
+    # asks for: the Windows secure desktop (UAC, lock screen) and a password
+    # field. They are registered here so the input layer refuses them through
+    # this same boundary instead of a rule hidden inside a module.
+    "input.secure_desktop": ActionTier.NEVER,
+    "input.password_field": ActionTier.NEVER,
 }
 
 

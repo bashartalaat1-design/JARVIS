@@ -106,6 +106,20 @@ _SEND_NO_SEPARATOR = re.compile(
 
 _SEND_TO_HIM = re.compile(rf"^\s*(?:ابعتله|ابعتها|قول له|قولها له)\s+(?P<msg>.+?)\s*$", re.DOTALL)
 
+# "اكتب" is both "write to someone" and "type". JARVIS now has a real keyboard,
+# so "اكتب hello world" is a typing request, not a message to a chat called
+# "hello": only the form that names a recipient ("اكتب لأحمد: أنا جاي") is a send.
+_WRITE_VERB = re.compile(r"^\s*اكتب\s+(?P<rest>.+)$", re.DOTALL)
+_RECIPIENT_MARKER = re.compile(r"^(?:ل|الى|إلى|to\b)", re.IGNORECASE)
+
+
+def _is_typing_request(flat: str) -> bool:
+    match = _WRITE_VERB.match(flat)
+    if match is None:
+        return False
+    return _RECIPIENT_MARKER.match(match.group("rest").strip()) is None
+
+
 _OPEN_CHAT = re.compile(
     r"^\s*(?:افتح|روح|خش|دخل|open|go to|switch to)\s+"
     r"(?:ال|لل|ل)?(?:شات|محادثه|محادثة|chat|conversation|dm)\s*"
@@ -183,6 +197,8 @@ def parse_intent(text: str) -> Intent:
         chat = normalized.group(match, "chat")
         message = normalized.group(match, "msg")
         if chat and message:
+            if _is_typing_request(flat):
+                return Intent(NONE)
             return Intent(WHATSAPP_SEND_MESSAGE, chat=chat, message=message, matched="send with separator")
 
     match = _SEND_TO_HIM.match(flat)
@@ -204,6 +220,8 @@ def parse_intent(text: str) -> Intent:
         if len(normalize(chat).strip()) < 2 or normalize(chat) in _NOT_A_NAME:
             return Intent(NONE)
         if chat and message:
+            if _is_typing_request(flat):
+                return Intent(NONE)
             return Intent(WHATSAPP_SEND_MESSAGE, chat=chat, message=message, confident=False, matched="send without separator")
 
     if _READ.search(flat):

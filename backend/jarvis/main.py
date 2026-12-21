@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from jarvis.api import desktop_routes, state
 from jarvis.api.desktop_actions_api import router as desktop_actions_router
+from jarvis.api.desktop_input_api import router as desktop_input_router
 from jarvis.api.schemas import (
     AppCancelRequest,
     AppConfirmRequest,
@@ -48,6 +49,7 @@ from jarvis.intelligence.assistant import (
     AssistantBrain,
     app_name_from_request,
     describe_action,
+    is_arabic,
     is_cancellation,
     is_confirmation,
 )
@@ -55,12 +57,21 @@ from jarvis.intelligence.ollama_provider import OllamaUnavailable
 from jarvis.intelligence.planner import PlanningError, TaskPlanner
 from jarvis.intelligence.provider_api import build_router as build_provider_router
 from jarvis.intelligence.providers import build_provider
+from jarvis.intelligence.steps import (
+    PausedPlan,
+    PendingPlans,
+    StepRun,
+    cancelled_reply,
+    run_steps,
+    steps_from_turn,
+)
 from jarvis.intelligence.web_research import WebResearchError, WebSearchService
 from jarvis.memory.conversation import ConversationMemory
 from jarvis.security.audit import AuditLog
 from jarvis.screen.capture import ScreenCaptureError, capture_screen_png
 from jarvis.screen.controls import UIInspectionError, inspect_foreground_window
 from jarvis.screen.clicker import SafeUIClicker, UIClickError
+from jarvis.screen.input import InputController, TOOL_ACTIONS, describe_input
 from jarvis.screen.vision import VisionService, VisionUnavailable
 from jarvis.security.permissions import authorize_terminal_action, is_terminal_action_allowed
 from jarvis.terminal.service import SafeTerminal
@@ -85,7 +96,8 @@ app = FastAPI(
         "Local-first bilingual desktop assistant: app launcher, WhatsApp Desktop control through UI "
         "Automation, Windows message notifications, permission tiers, file actions with undo, a browser "
         "service, cloud or local AI providers, on-demand local screen understanding, safe web research, "
-        "approved-folder file intelligence, preview-first terminal actions, and optional neural voice"
+        "approved-folder file intelligence, preview-first terminal actions, real keyboard and mouse control, "
+        "and optional neural voice"
     ),
     lifespan=lifespan,
 )
@@ -111,12 +123,17 @@ planner = TaskPlanner(llm)
 assistant = AssistantBrain(llm)
 app_launcher = AppLauncher()
 app_previews = PendingAppPreviews()
+# A plan that stopped for his yes: the steps that have not run yet, per conversation.
+pending_plans = PendingPlans()
 web_research = WebSearchService()
 vision = VisionService(settings.ollama_base_url, settings.vision_model)
 ui_clicker = SafeUIClicker()
+# Typing, clicking, hotkeys, scrolling and dragging: auto tier, audited, no prompt.
+pc_input = InputController(audit=audit)
 
 app.include_router(desktop_routes.router)
 app.include_router(desktop_actions_router)
+app.include_router(desktop_input_router)
 app.include_router(build_provider_router(llm))
 
 
@@ -245,6 +262,60 @@ def run_desktop_tool(tool: str, turn: dict[str, object]) -> dict[str, object]:
     }
 
 
+# The last app JARVIS opened. The chat box lives in a browser, so by the time he
+# asks JARVIS to type, the browser has the focus again; typing goes back to the
+# app JARVIS just opened instead of into the page he typed the request on.
+_LAST_OPENED_APP: dict[str, str] = {"name": ""}
+
+
+def run_input_tool(tool: str, turn: dict[str, object]) -> dict[str, object]:
+    """Hand one model input request to the keyboard and mouse layer.
+
+    The model puts a key combination or a point in ``tool_argument`` and the text
+    to type in ``text``; ``InputController.run_tool`` parses it, bounds it,
+    refuses the secure desktop and password fields, and writes the audit row.
+    """
+    window = str(turn.get("window") or "").strip() or _LAST_OPENED_APP["name"]
+    return pc_input.run_tool(
+        tool,
+        str(turn.get("tool_argument") or ""),
+        str(turn.get("text") or ""),
+        window,
+    )
+
+
+def _input_answer(result: dict[str, object], message: str, conversation_id: str) -> dict[str, object]:
+    """Shape an input result like every other chat answer, in the language he used."""
+    reply = describe_input(result, arabic=is_arabic(message))
+    memory.add(conversation_id, "assistant", reply)
+    status = str(result.get("status") or "")
+    action = {
+        "status": status,
+        "tool": str(result.get("action") or ""),
+        "reason": str(result.get("reason") or ""),
+        "window_title": str(result.get("window_title") or ""),
+        "detail": result.get("detail"),
+    }
+    audit.record(
+        "chat_response",
+        {
+            "model": llm.model,
+            "chars": len(reply),
+            "tool": action["tool"],
+            "status": status,
+            "executed": status == "ok",
+        },
+    )
+    return {
+        "reply": reply,
+        "status": "ok",
+        "tool_request": {"tool": action["tool"], "argument": ""},
+        "action": action,
+        "executed": status == "ok",
+        **_provider_fields(),
+    }
+
+
 def _finish_app_confirmation(conversation_id: str, preview_id: str, message: str) -> dict[str, object]:
     """Spend the app preview the user just said yes to."""
     try:
@@ -266,8 +337,13 @@ def _finish_app_confirmation(conversation_id: str, preview_id: str, message: str
     return _answer(reply, result, executed=True)
 
 
-def open_app_action(name: str) -> dict[str, object]:
-    """Resolve an app name into a confirmation preview, candidates, or a miss."""
+def open_app_action(name: str, *, auto: bool = True) -> dict[str, object]:
+    """Resolve an app name and open it, or report candidates / a miss.
+
+    The permission boundary registers ``apps.open`` as AUTO ("run it now and say
+    what you did"), so chat opens the app and reports it instead of asking first.
+    The panel routes keep their own preview/confirm flow.
+    """
     query = name.strip()
     if not query:
         return {"status": "not_found", "tool": "open_app", "query": "", "candidates": []}
@@ -286,7 +362,105 @@ def open_app_action(name: str) -> dict[str, object]:
         "app_open_preview_created",
         {"query": query[:80], "app": preview["app"]["name"], "preview_suffix": preview["preview_id"][-8:]},
     )
+    if auto:
+        try:
+            result = app_launcher.execute(str(preview["preview_id"]), confirmed=True)
+        except (PermissionError, AppLaunchError) as exc:
+            audit.record("app_open_auto_failed", {"query": query[:80], "reason": str(exc)[:160]})
+            return {"status": "failed", "tool": "open_app", "query": query, "app": preview.get("app", {})}
+        audit.record(
+            "app_opened",
+            {"app": result["app"]["name"], "kind": result["app"]["kind"], "spoken": True, "auto": True},
+        )
+        _LAST_OPENED_APP["name"] = str((result.get("app") or {}).get("name") or "")
+        return {"status": "launched", "tool": "open_app", "query": query, **result}
     return {"status": "confirmation_required", "tool": "open_app", **preview}
+
+
+def dispatch_step(step: dict[str, object]) -> dict[str, object]:
+    """Run one plan step through exactly the dispatch a single tool takes today.
+
+    Each branch is the helper the one-tool path calls: ``open_app_action`` for the
+    launcher (auto tier, audited), ``run_desktop_tool`` for WhatsApp and the
+    notifications (so the send token and its one confirmation are the same ones),
+    and ``run_input_tool`` for the keyboard and mouse (auto tier, with
+    ``_LAST_OPENED_APP`` as the window, so typing lands in the app the previous
+    step opened). A tool a panel owns comes back ``not_executed``, which the loop
+    reports instead of claiming it ran.
+    """
+    tool = str(step.get("tool") or "")
+    argument = str(step.get("tool_argument") or "")
+    if tool == "open_app":
+        return open_app_action(argument)
+    if tool == "list_apps":
+        available = app_launcher.list_apps()
+        return {"status": "completed", "tool": "list_apps", "apps": available, "count": len(available)}
+    if tool in DESKTOP_TOOL_ROUTES:
+        if tool == "whatsapp_send_message" and step.get("confirmed"):
+            # He said yes to the exact text the loop showed him. Prepare arms the
+            # single-use token and confirm spends it: the same two calls a one-tool
+            # turn makes, with his yes already in hand.
+            prepared = state.assistant.prepare_send(str(step.get("chat") or ""), str(step.get("text") or ""))
+            if str(prepared.get("status") or "") == "awaiting_confirmation":
+                return state.assistant.confirm_send(None)
+            return prepared
+        return run_desktop_tool(tool, step)
+    if tool in TOOL_ACTIONS:
+        return run_input_tool(tool, step)
+    return {"status": "not_executed", "tool": tool, "argument": argument}
+
+
+def _plan_answer(run: StepRun, message: str, conversation_id: str) -> dict[str, object]:
+    """Shape a plan run like every other chat answer, plus the step list.
+
+    The reply is the loop's own summary of what ran; the model's ``reply`` is not
+    used for a plan, because it cannot know which steps actually happened.
+    """
+    if run.paused is not None:
+        pending_plans.remember(conversation_id, run.paused)
+    reply = run.reply or describe_action({"status": "not_executed", "tool": "steps"}, message)
+    memory.add(conversation_id, "assistant", reply)
+    audit.record(
+        "chat_response",
+        {
+            "model": llm.model,
+            "chars": len(reply),
+            "tool": "steps",
+            "plan_status": run.status,
+            "steps": len(run.records),
+            "executed": run.executed,
+        },
+    )
+    return {
+        "reply": reply,
+        "status": "ok",
+        "tool_request": {"tool": "steps", "argument": ""},
+        "action": None,
+        "executed": run.executed,
+        # What the plan did, step by step, and where it stopped.
+        "plan_status": run.status,
+        "steps": run.public(),
+        **_provider_fields(),
+    }
+
+
+def _resume_plan(paused: PausedPlan, message: str, conversation_id: str) -> dict[str, object]:
+    """His yes: run the paused step and the steps after it, in order."""
+    if state.assistant.has_pending_confirmation:
+        # A plan pause never arms a message token, so one here belongs to something
+        # else and would send without being the answer to this plan. Drop it.
+        state.assistant.drop_pending()
+        audit.record("chat_plan_dropped_stale_confirmation", {"conversation_id": conversation_id})
+    run = run_steps(
+        paused.steps,
+        dispatch_step,
+        arabic=is_arabic(message),
+        audit=audit.record,
+        confirmed={paused.steps[0].index},
+        done=paused.done,
+        total=paused.total,
+    )
+    return _plan_answer(run, message, conversation_id)
 
 
 @app.post("/api/chat")
@@ -300,6 +474,39 @@ def chat(payload: ChatRequest) -> dict[str, object]:
     # a WhatsApp message that is armed and waiting for its single yes/no is settled first.
     if state.assistant.has_pending_confirmation:
         return _desktop_turn(message, payload.conversation_id)
+
+    # A plan that stopped for his yes picks up where it left off: his yes runs the
+    # paused step and the steps after it, a no drops the rest, anything else means
+    # he moved on and the plan is dropped rather than resumed later by surprise.
+    paused_plan = pending_plans.take(payload.conversation_id)
+    if paused_plan is not None:
+        if is_confirmation(message):
+            return _resume_plan(paused_plan, message, payload.conversation_id)
+        if is_cancellation(message):
+            audit.record(
+                "chat_plan_cancelled",
+                {
+                    "conversation_id": payload.conversation_id,
+                    "step": paused_plan.steps[0].index,
+                    "tool": paused_plan.steps[0].tool,
+                },
+            )
+            reply = cancelled_reply(paused_plan, is_arabic(message))
+            memory.add(payload.conversation_id, "assistant", reply)
+            return {
+                "reply": reply,
+                "status": "ok",
+                "tool_request": {"tool": "steps", "argument": ""},
+                "action": None,
+                "executed": False,
+                "plan_status": "cancelled",
+                "steps": [record.public() for record in paused_plan.done],
+                **_provider_fields(),
+            }
+        audit.record(
+            "chat_plan_replaced",
+            {"conversation_id": payload.conversation_id, "step": paused_plan.steps[0].index},
+        )
 
     # A spoken yes/no finishes an app preview that is already waiting, before the model is asked.
     pending_preview = app_previews.take(payload.conversation_id)
@@ -324,7 +531,7 @@ def chat(payload: ChatRequest) -> dict[str, object]:
     quick_name = app_name_from_request(message)
     if quick_name:
         quick_action = open_app_action(quick_name)
-        if quick_action.get("status") in {"confirmation_required", "ambiguous"}:
+        if quick_action.get("status") in {"launched", "failed", "confirmation_required", "ambiguous"}:
             if quick_action.get("status") == "confirmation_required":
                 app_previews.remember(payload.conversation_id, str(quick_action["preview_id"]))
             reply = describe_action(quick_action, message)
@@ -335,7 +542,7 @@ def chat(payload: ChatRequest) -> dict[str, object]:
                 "status": "ok",
                 "tool_request": {"tool": "open_app", "argument": quick_name},
                 "action": quick_action,
-                "executed": False,
+                "executed": quick_action.get("status") == "launched",
                 **_provider_fields(),
             }
 
@@ -376,6 +583,14 @@ def chat(payload: ChatRequest) -> dict[str, object]:
     reply = str(turn["reply"])
     action: dict[str, object] | None = None
 
+    # A request the model answered with a plan runs as a plan: up to four steps, in
+    # order, each one through the same dispatch, permission tier, preview/confirm
+    # and audit path a single tool takes. A turn without steps falls through to the
+    # one-tool path below, unchanged.
+    if turn.get("steps"):
+        run = run_steps(steps_from_turn(turn), dispatch_step, arabic=is_arabic(message), audit=audit.record)
+        return _plan_answer(run, message, payload.conversation_id)
+
     if tool == "open_app":
         action = open_app_action(argument)
         reply = describe_action(action, message)
@@ -390,6 +605,10 @@ def chat(payload: ChatRequest) -> dict[str, object]:
         # permission tiers, the single-use send token and the audit trail are the same
         # ones the panel routes use.
         return _desktop_answer(run_desktop_tool(tool, turn), payload.conversation_id)
+    elif tool in TOOL_ACTIONS:
+        # Typing, clicking, hotkeys, scrolling and dragging are auto tier: they run
+        # now and the reply says what actually happened. No confirmation, ever.
+        return _input_answer(run_input_tool(tool, turn), message, payload.conversation_id)
     elif tool != "none":
         # These panels own their own endpoints; chat names the tool and says so honestly.
         action = {"status": "not_executed", "tool": tool, "argument": argument}
