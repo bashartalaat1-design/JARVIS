@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -50,6 +50,34 @@ class ConversationMemory:
                 (conversation_id, bounded_limit),
             ).fetchall()
         return [{"role": role, "content": content} for role, content in reversed(rows)]
+
+    def search(self, text: str, limit: int = 8, *, conversation_id: str = "", days: int = 0) -> list[dict[str, str]]:
+        """Past turns whose words match, newest first, with their role and time.
+
+        This is what "reply to what I sent you yesterday" needs: the words, when they
+        were said, and who said them - not only the last few turns of this chat.
+        """
+        needle = f"%{str(text or '').strip()}%"
+        bounded = max(1, min(int(limit), 25))
+        query = (
+            "SELECT role, content, created_at, conversation_id FROM conversation_messages "
+            "WHERE content LIKE ?"
+        )
+        params: list[object] = [needle]
+        if conversation_id:
+            query += " AND conversation_id = ?"
+            params.append(conversation_id)
+        if days and int(days) > 0:
+            query += " AND created_at >= ?"
+            params.append((datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat())
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(bounded)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(query, params).fetchall()
+        return [
+            {"role": role, "content": content, "created_at": created_at, "conversation_id": conversation}
+            for role, content, created_at, conversation in rows
+        ]
 
     def clear(self, conversation_id: str) -> int:
         with closing(sqlite3.connect(self.database_path)) as connection:

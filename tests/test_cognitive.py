@@ -1,4 +1,5 @@
 import tempfile
+import os
 import unittest
 from pathlib import Path
 
@@ -100,7 +101,7 @@ class FakePlannerProvider:
         self.messages = []
         self.schema = {}
 
-    def structured_chat(self, messages, schema, options=None):
+    def structured_chat(self, messages, schema, options=None, **kwargs):
         self.messages = messages
         self.schema = schema
         return {
@@ -139,7 +140,7 @@ class TaskPlannerTests(unittest.TestCase):
 
     def test_planner_rejects_invalid_structured_output(self):
         class InvalidProvider:
-            def structured_chat(self, messages, schema, options=None):
+            def structured_chat(self, messages, schema, options=None, **kwargs):
                 return {"goal": "Incomplete"}
 
         with self.assertRaises(PlanningError):
@@ -150,10 +151,29 @@ if __name__ == "__main__":
     unittest.main()
 
 class VoiceSelectionTests(unittest.TestCase):
-    def test_arabic_text_uses_egyptian_voice(self):
+    """The voice he hears: the machine's own, offline, unless he asks for the online one."""
+
+    def setUp(self):
+        for key in ("JARVIS_VOICE_PROVIDER", "JARVIS_VOICE", "JARVIS_VOICE_PROFILE"):
+            os.environ.pop(key, None)
+        self.addCleanup(os.environ.pop, "JARVIS_VOICE_PROVIDER", None)
+
+    def test_arabic_text_uses_the_local_arabic_voice(self):
+        self.assertEqual(choose_voice("أهلاً بك يا جارفيس"), "Microsoft Shakir")
+
+    def test_english_text_uses_the_local_english_voice(self):
+        self.assertEqual(choose_voice("Hello, JARVIS"), "Microsoft David Desktop")
+
+    def test_the_online_voice_is_still_reachable_by_name(self):
+        os.environ["JARVIS_VOICE_PROVIDER"] = "edge"
+        self.assertEqual(choose_voice("Hello, JARVIS"), "en-GB-RyanNeural")
         self.assertEqual(choose_voice("أهلاً بك يا جارفيس"), "ar-EG-ShakirNeural")
 
-    def test_english_text_uses_english_voice(self):
-        self.assertEqual(choose_voice("Hello, JARVIS"), "en-US-GuyNeural")
+    def test_the_machine_voice_is_the_default_profile(self):
+        from jarvis.voice.tts import DEFAULT_PROFILE, voice_profile, voice_provider
+
+        self.assertEqual(DEFAULT_PROFILE, "machine")
+        self.assertEqual(voice_profile(), "machine")
+        self.assertEqual(voice_provider(), "local")
 
 

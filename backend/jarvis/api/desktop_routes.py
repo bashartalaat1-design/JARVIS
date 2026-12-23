@@ -82,6 +82,10 @@ def whatsapp_messages(limit: int = Query(default=10, ge=1, le=30)) -> dict[str, 
     return _http(state.assistant.read_messages(limit))
 
 
+# Sending is auto tier: this route sends, and the reply names the chat and the exact
+# text. The name stays for the page that already calls it, and the two routes below
+# stay because the boundary still has a confirm tier: if whatsapp.send_message ever
+# goes back to it, prepare_send arms a token again and these are how it is spent.
 @router.post("/api/whatsapp/send/preview")
 def whatsapp_send_preview(payload: WhatsAppSendPreviewRequest) -> dict[str, Any]:
     return _http(state.assistant.prepare_send(payload.chat, payload.text))
@@ -92,7 +96,7 @@ def whatsapp_send_confirm(payload: WhatsAppSendConfirmRequest) -> dict[str, Any]
     if not payload.confirmed:
         raise HTTPException(
             status_code=403,
-            detail="Sending a message needs one explicit confirmation covering the exact text.",
+            detail="Confirming a send needs confirmed=true; without an armed token there is nothing to confirm.",
         )
     return _http(state.assistant.confirm_send(payload.token))
 

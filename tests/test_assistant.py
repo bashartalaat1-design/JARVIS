@@ -20,7 +20,7 @@ class FakeProvider:
         self.schema = {}
         self.options = {}
 
-    def structured_chat(self, messages, schema, options=None):
+    def structured_chat(self, messages, schema, options=None, **kwargs):
         self.messages = messages
         self.schema = schema
         self.options = options or {}
@@ -187,7 +187,9 @@ class DescribeActionTests(unittest.TestCase):
         self.assertIn("expired", describe_action({"status": "expired"}, "yes"))
 
     def test_unwired_tool_never_claims_success(self):
-        text = describe_action({"status": "not_executed", "tool": "web_search"}, "search the web")
+        # No advertised tool answers this way any more (tests/test_tool_wiring.py
+        # proves it); a name with no handler behind it still must not claim success.
+        text = describe_action({"status": "not_executed", "tool": "format_disk"}, "format the disk")
         self.assertIn("not wired to chat", text.lower())
 
 

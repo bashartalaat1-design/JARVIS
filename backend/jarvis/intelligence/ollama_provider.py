@@ -15,15 +15,59 @@ __all__ = [
 ]
 
 
-def history_messages(history: list[dict[str, str]] | None) -> list[dict[str, str]]:
-    """Normalize stored conversation history into provider-safe chat messages."""
-    safe_messages: list[dict[str, str]] = []
-    for item in (history or [])[-10:]:
+# What the conversation history may cost, in tokens, on one request.
+#
+# The prompt and the tool schema are fixed and already close to the whole of a
+# small model's budget; history is the part that grows without limit, and it was
+# costing about 3,200 tokens on a twenty-turn conversation. Groq's free tier is
+# 8,000 tokens a minute, so one request was most of a minute's allowance. 1,200
+# leaves room for the answer and keeps two or three real turns of context.
+HISTORY_TOKEN_BUDGET = 1200
+# One message is never cut in half: a truncated sentence is worse context than a
+# message that was left out. This is only the ceiling for a single message.
+MAX_HISTORY_MESSAGE_CHARS = 1800
+# Tokens are estimated, not counted: Arabic runs about three characters to a
+# token and English about four, and three is the safe side of both.
+CHARS_PER_TOKEN = 3
+
+
+def estimate_tokens(text: str) -> int:
+    """A deliberate over-estimate of what a piece of text costs the model."""
+    return max(1, len(str(text or "")) // CHARS_PER_TOKEN)
+
+
+def bounded_history(
+    history: list[dict[str, str]] | None,
+    budget: int = HISTORY_TOKEN_BUDGET,
+) -> list[dict[str, str]]:
+    """The newest turns of the conversation that fit in ``budget`` tokens.
+
+    Whole messages only, newest first, and the order is restored before they are
+    sent: the oldest turn is dropped rather than a message being cut in half.
+    """
+    kept: list[dict[str, str]] = []
+    spent = 0
+    for item in reversed(list(history or [])):
         role = item.get("role")
         content = item.get("content", "")
-        if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
-            safe_messages.append({"role": role, "content": content[:1800]})
-    return safe_messages
+        if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
+            continue
+        cost = estimate_tokens(content)
+        if kept and spent + cost > budget:
+            break
+        if cost > budget:
+            # One message bigger than the whole budget: it goes alone, bounded.
+            kept.append({"role": role, "content": content[:MAX_HISTORY_MESSAGE_CHARS]})
+            break
+        kept.append({"role": role, "content": content[:MAX_HISTORY_MESSAGE_CHARS]})
+        spent += cost
+    kept.reverse()
+    return kept
+
+
+def history_messages(history: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    """Normalize stored conversation history into provider-safe chat messages."""
+    return bounded_history(history)
 
 
 class OllamaUnavailable(RuntimeError):

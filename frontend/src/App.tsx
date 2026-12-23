@@ -1,13 +1,53 @@
 import { useEffect, useRef, useState } from 'react';
 import HudBackdrop from './hud/HudBackdrop';
+import BrainView from './brain/BrainView';
 import Panel from './hud/Panel';
+import ResultDeck from './hud/ResultDeck';
 import SignalCard from './hud/SignalCard';
 import VoiceCore, { type CoreState } from './hud/VoiceCore';
 import { useMicrophone } from './hud/useMicrophone';
+import ModelStudio, { type StudioMode } from './models3d/ModelStudio';
+import DevicesPanel from './devices/DevicesPanel';
+import ModelProviderCard from './settings/ModelProviderCard';
+import './models3d/models3d.css';
 
 type Health = { status: string; app: string; version: string; model: string };
 type AIStatus = { provider: string; connected: boolean; model: string; model_available: boolean; available_models: string[] };
 type Message = { role: 'user' | 'assistant'; text: string };
+
+/**
+ * The screen as the backend holds it (jarvis/ui_state.py). A chat sentence sets a
+ * view, this page applies it, and a click here posts the same view back, so there
+ * is one truth rather than two.
+ */
+type UiScreen = {
+  studio_open: boolean;
+  studio_mode: string;
+  hand_control: boolean;
+  voice_on: boolean;
+  theme: string;
+  brain_open: boolean;
+  show_cards: boolean;
+  revision: number;
+};
+
+/** The backend names the workspaces; the panel names them its own way. */
+const STUDIO_MODES: Record<string, StudioMode> = {
+  chemistry: 'chem',
+  physics: 'physics',
+  geometry: 'geometry',
+  build: 'build',
+  scene: 'scene',
+};
+
+/** The view name to post when he clicks a workspace himself. */
+const STUDIO_VIEWS: Record<StudioMode, string> = {
+  scene: 'studio',
+  chem: 'chemistry',
+  physics: 'physics',
+  geometry: 'geometry',
+  build: 'build',
+};
 type PlanStep = {
   title: string;
   description: string;
@@ -92,6 +132,7 @@ const NAV_ITEMS = [
   { glyph: '⌕', label: 'Research', drawer: 'web' },
   { glyph: '▤', label: 'Files', drawer: 'files' },
   { glyph: '⌘', label: 'Terminal', drawer: 'terminal' },
+  { glyph: '⬢', label: '3D / كيمياء / فيزياء', drawer: 'studio' },
   { glyph: '◷', label: 'Task history', drawer: 'conversation' },
 ];
 
@@ -169,17 +210,14 @@ export default function App() {
   const [voiceEnabled, setVoiceEnabled] = useState(() => window.localStorage.getItem('jarvis.voiceEnabled') === 'true');
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voiceError, setVoiceError] = useState('');
-  // Wall clock for the header readout. Display only, nothing depends on it.
-  const [clock, setClock] = useState(() => new Date());
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const voiceRequestRef = useRef<AbortController | null>(null);
   const voiceEnabledRef = useRef(voiceEnabled);
+  const [studioMode, setStudioMode] = useState<StudioMode>('scene');
+  /** The revision last applied or written, so a poll never undoes a click. */
+  const uiRevisionRef = useRef(-1);
 
-  useEffect(() => {
-    const tick = window.setInterval(() => setClock(new Date()), 1000);
-    return () => window.clearInterval(tick);
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -334,6 +372,65 @@ export default function App() {
     if (!enabled) stopSpeech();
   }
 
+  /** Apply one screen state that came from the chat, without posting it back. */
+  function applyScreen(data: UiScreen) {
+    const wanted = STUDIO_MODES[data.studio_mode];
+    if (wanted) setStudioMode(wanted);
+    setOpenDrawers(drawers => {
+      const next = { ...drawers };
+      next.studio = data.studio_open || Boolean(wanted);
+      next.brain = data.brain_open;
+      if (data.show_cards) next.web = true;
+      return next;
+    });
+    if (data.voice_on !== voiceEnabledRef.current) toggleVoice(data.voice_on);
+    // hand_control and theme are the studio's own switches; the studio reads them
+    // from this same state, so the page does not apply them a second time here.
+  }
+
+  /** Tell the backend what the page just did, so the next poll agrees with it. */
+  async function postUiView(view: string) {
+    try {
+      const response = await fetch(`${API}/api/ui/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ view }),
+      });
+      if (!response.ok) return;
+      const body = await response.json();
+      // This endpoint answers with the whole state, or with {ok, view, state}:
+      // both shapes carry the revision the next poll has to skip.
+      const next = (body?.state ?? body) as UiScreen;
+      if (typeof next?.revision === 'number') uiRevisionRef.current = next.revision;
+    } catch {
+      // The page works without it; clicking still does everything.
+    }
+  }
+
+  useEffect(() => {
+    let alive = true;
+    async function pull() {
+      try {
+        const response = await fetch(`${API}/api/ui/state`);
+        if (!response.ok) return;
+        const data = await response.json() as UiScreen;
+        if (!alive || typeof data?.revision !== 'number') return;
+        // Older or equal: a poll that left before his click must not undo it.
+        if (data.revision <= uiRevisionRef.current) return;
+        uiRevisionRef.current = data.revision;
+        applyScreen(data);
+      } catch {
+        // No state endpoint: the page keeps its own state.
+      }
+    }
+    void pull();
+    const timer = window.setInterval(() => void pull(), 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   async function sendMessage(event: React.FormEvent) {
     event.preventDefault();
     await submitMessage(input);
@@ -358,6 +455,21 @@ export default function App() {
       if (!response.ok) throw new Error(data.detail ?? 'تعذر تنفيذ الطلب.');
       const reply = data.reply ?? 'لم أستطع قراءة رد الخادم.';
       setMessages(items => [...items, { role: 'assistant', text: reply }]);
+      // A search asked for here lands in the same deck the panel fills: the reply
+      // is the summary, the cards are the results. The backend sends them at the
+      // top of the answer, and inside the tool detail as well.
+      const detail = data.action?.detail;
+      const chatResults = Array.isArray(data.results)
+        ? data.results
+        : Array.isArray(detail?.results) ? detail.results : [];
+      if (chatResults.length > 0) {
+        setWebResults(chatResults);
+        setWebAnswer(null);
+        setWebPage(null);
+        const query = data.web?.query ?? detail?.query;
+        if (typeof query === 'string' && query) setWebQuery(query);
+        setOpenDrawers(drawers => (drawers.web ? drawers : { ...drawers, web: true }));
+      }
       if (voiceEnabledRef.current) void speakText(reply);
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'تعذر الاتصال بالخادم.';
@@ -919,57 +1031,6 @@ export default function App() {
   return <div className="hud">
     <HudBackdrop />
 
-    <header className="top">
-      <div className="top-brand">
-        <span className="brand-glyph" aria-hidden="true">
-          <svg viewBox="0 0 40 40" focusable="false">
-            <circle cx="20" cy="20" r="18" fill="none" stroke="#6fe3ff" strokeOpacity="0.35" strokeWidth="1" />
-            <circle cx="20" cy="20" r="13" fill="none" stroke="#6fe3ff" strokeOpacity="0.6" strokeWidth="1" strokeDasharray="3 4" />
-            <path d="M20 8 L29 20 L20 32 L11 20 Z" fill="none" stroke="#bff4ff" strokeOpacity="0.85" strokeWidth="1.2" />
-            <circle cx="20" cy="20" r="2.2" fill="#bff4ff" />
-          </svg>
-        </span>
-        <div className="brand-text">
-          <b>JARVIS</b>
-          <small>LOCAL COMMAND SYSTEM</small>
-        </div>
-      </div>
-
-      <div className="top-readouts">
-        <div className="readout">
-          <span>CORE</span>
-          <strong className={coreOnline ? 'ok' : 'bad'}>{coreOnline ? 'ONLINE' : 'OFFLINE'}</strong>
-        </div>
-        <div className="readout">
-          <span>MODEL</span>
-          <strong title={aiStatus?.model ?? undefined}>{aiStatus ? (aiStatus.connected ? (aiStatus.model_available ? aiStatus.model : 'MISSING') : 'OFFLINE') : '—'}</strong>
-        </div>
-        <div className="readout">
-          <span>VISION</span>
-          <strong>{visionStatus?.model_available ? 'READY' : visionStatus?.connected ? 'NOT INSTALLED' : '—'}</strong>
-        </div>
-        <div className="readout">
-          <span>LINK</span>
-          <strong>{conversationId.slice(0, 8).toUpperCase()}</strong>
-        </div>
-        <div className="readout">
-          <span>LOCAL TIME</span>
-          <strong>{clock.toLocaleTimeString('en-GB', { hour12: false })}</strong>
-        </div>
-      </div>
-
-      <div className="top-actions">
-        <label className="voice-toggle">
-          <input type="checkbox" checked={voiceEnabled} onChange={event => toggleVoice(event.target.checked)}/>
-          <span>{voiceEnabled ? 'Auto voice on' : 'Enable voice'}</span>
-        </label>
-        {voiceBusy && <button type="button" className="btn ghost small" onClick={stopSpeech}>Stop voice</button>}
-        <div className={`status-pill ${coreOnline ? 'ok' : 'bad'}`}>
-          <span className="pulse-dot" aria-hidden="true" />
-          {coreOnline ? 'CORE ONLINE' : 'API OFFLINE'}
-        </div>
-      </div>
-    </header>
 
     <main className="stage">
       <div className="stage-head">
@@ -1024,6 +1085,15 @@ export default function App() {
         <div className="composer-buttons">
           <button type="submit" className="btn" disabled={busy || planning || !input.trim()}>Send</button>
           <button type="button" className="btn secondary" onClick={createPlan} disabled={busy || planning || !input.trim()}>{planning ? 'Planning…' : 'Plan task'}</button>
+          <label className="voice-toggle">
+            <input type="checkbox" checked={voiceEnabled} onChange={event => {
+              const on = event.target.checked;
+              toggleVoice(on);
+              void postUiView(on ? 'voice_on' : 'voice_off');
+            }}/>
+            <span>{voiceEnabled ? 'Auto voice on' : 'Enable voice'}</span>
+          </label>
+          {voiceBusy && <button type="button" className="btn ghost small" onClick={stopSpeech}>Stop voice</button>}
         </div>
       </form>
       <p className="fine">Spoken replies use Microsoft Edge TTS when Auto voice is on. Planning proposes steps only; it does not execute them.</p>
@@ -1302,15 +1372,7 @@ export default function App() {
         </form>
         <p className="fine">Public pages only. Page text is treated as untrusted data; JARVIS cannot follow instructions embedded in websites.</p>
         {webError && <div className="alert" role="alert">{webError}</div>}
-        {webResults.length > 0 && <div className="results">
-          <b className="results-title">Search results</b>
-          {webResults.map((result, index) => <article className="result" key={`${result.url}-${index}`}>
-            <strong>{result.title}</strong>
-            <small>{new URL(result.url).hostname}</small>
-            <p>{result.snippet}</p>
-            <button type="button" className="btn ghost tiny" disabled={webBusy} onClick={() => void readWebPage(result.url)}>Read page</button>
-          </article>)}
-        </div>}
+        {webResults.length > 0 && <ResultDeck results={webResults} busy={webBusy} onReadPage={url => void readWebPage(url)} />}
         {webAnswer && <div className="subcard">
           <b className="subcard-title">JARVIS research summary</b>
           <p>{webAnswer.answer}</p>
@@ -1422,9 +1484,27 @@ export default function App() {
       </Panel>
 
       <Panel
+        eyebrow="STUDIO" title="3D · كيمياء · فيزياء · هندسة · بناء" tag="محلي · Rapier" index={6} className="panel-wide"
+        collapsible open={!!openDrawers.studio} onToggle={() => {
+          const open = !openDrawers.studio;
+          toggleDrawer('studio');
+          void postUiView(open ? 'studio' : 'studio_close');
+        }}
+        summary="موديلات 3D، جزيئات، تفاعلات، فيزياء، هندسة، وبناء حر"
+      >
+        <ModelStudio
+          mode={studioMode}
+          onModeChange={next => {
+            setStudioMode(next);
+            void postUiView(STUDIO_VIEWS[next]);
+          }}
+        />
+      </Panel>
+
+      <Panel
         eyebrow="SYSTEM" title="Modules" index={5}
         collapsible open={!!openDrawers.modules} onToggle={() => toggleDrawer('modules')}
-        summary={`${MODULES.length} modules · ${coreOnline ? 'core online' : 'core offline'}`}
+        summary={`${MODULES.length} modules · ${coreOnline ? 'core online' : 'core offline'}${aiStatus?.model ? ' · ' + aiStatus.model : ''}`}
       >
         <div className="modules">
           {MODULES.map(module => <div className="module" key={module.title}>
@@ -1438,8 +1518,31 @@ export default function App() {
         </div>
         <p className="fine">File Intelligence is read-only and limited to explicitly approved folders and safe document types. Credentials and system folders are excluded. Terminal actions remain limited to approved diagnostics.</p>
       </Panel>
+
+      <Panel
+        eyebrow="DEVICES" title="التلفزيون · الموبايل" tag="LOCAL NETWORK · ADB" index={8}
+        collapsible open={!!openDrawers.devices} onToggle={() => toggleDrawer('devices')}
+        summary="LG webOS TV on this network, and the Android phone over ADB"
+      >
+        <p className="fine">Both devices are also reachable by a sentence: «شغل التلفزيون»، «صوت التلفزيون 30»، «افتح واتساب على الموبايل»، «صور الشاشة من الموبايل». The TV asks for its own permission on its screen the first time, and the phone's pairing code expires in under a minute, so it is typed here.</p>
+        <DevicesPanel apiBase={API} />
+        <ModelProviderCard apiBase={API} />
+      </Panel>
+
+      <Panel
+        eyebrow="MEMORY" title="The brain" tag="READ ONLY" index={7}
+        collapsible open={!!openDrawers.brain} onToggle={() => {
+          const open = !openDrawers.brain;
+          toggleDrawer('brain');
+          void postUiView(open ? 'brain' : 'brain_close');
+        }}
+        summary="what JARVIS has stored about you"
+      >
+        <p className="fine">A map of the local stores: preferences, reminders, documents, past conversations and the tools JARVIS can use. Nothing here is invented - a store that is empty is simply absent.</p>
+        <BrainView apiBase={API} />
+      </Panel>
     </section>
 
-    <footer className="hud-foot">JARVIS v0.9.0 · Local vision, approved UI control, web research, file intelligence, terminal approval and voice · Windows 11</footer>
+    <footer className="hud-foot">Local vision, approved UI control, web research, file intelligence, terminal approval and voice · Windows 11</footer>
   </div>;
 }

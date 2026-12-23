@@ -26,13 +26,27 @@ class PermissionTierTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertTrue(decide(action).allowed)
 
-    def test_sending_needs_one_confirmation(self):
-        without = decide("whatsapp.send_message")
-        self.assertFalse(without.allowed)
-        self.assertIs(without.tier, ActionTier.CONFIRM)
+    def test_sending_a_message_runs_without_asking(self):
+        """He already named the chat and said the words; the gate is the chat check."""
+        decision = decide("whatsapp.send_message")
 
-        with_confirmation = decide("whatsapp.send_message", confirmed=True)
-        self.assertTrue(with_confirmation.allowed)
+        self.assertTrue(decision.allowed)
+        self.assertIs(decision.tier, ActionTier.AUTO)
+
+    def test_saving_and_deleting_a_routine_run_without_asking(self):
+        for action in ("routines.add", "routines.delete"):
+            with self.subTest(action=action):
+                decision = decide(action)
+                self.assertTrue(decision.allowed)
+                self.assertIs(decision.tier, ActionTier.AUTO)
+
+    def test_the_confirm_tier_keeps_the_actions_he_cannot_see_coming(self):
+        for action in ("files.write_outside_roots", "email.send", "message.send"):
+            with self.subTest(action=action):
+                without = decide(action)
+                self.assertFalse(without.allowed)
+                self.assertIs(without.tier, ActionTier.CONFIRM)
+                self.assertTrue(decide(action, confirmed=True).allowed)
 
     def test_never_tier_cannot_be_confirmed(self):
         for action in ("files.delete", "money.pay", "system.settings", "software.install"):
@@ -51,16 +65,24 @@ class PermissionTierTests(unittest.TestCase):
                 self.assertIn(item.action, ACTION_TIERS)
                 self.assertIs(item.tier, ACTION_TIERS[item.action])
 
-    def test_only_sending_is_confirm_among_whatsapp_tools(self):
+    def test_no_whatsapp_tool_asks_for_confirmation(self):
         confirm_tools = [item.tool for item in CAPABILITIES if item.tier is ActionTier.CONFIRM]
-        self.assertEqual(confirm_tools, ["whatsapp_send_message"])
+        self.assertEqual(confirm_tools, [])
 
     def test_boundary_is_describable_for_audit(self):
         rows = describe_tiers()
         self.assertEqual([row["tier"] for row in rows], ["auto", "confirm", "never"])
-        auto_actions = dict((row["tier"], row["actions"]) for row in rows)["auto"]
-        self.assertIn("whatsapp.read_messages", auto_actions)
-        self.assertNotIn("whatsapp.send_message", auto_actions)
+        by_tier = dict((row["tier"], row["actions"]) for row in rows)
+        self.assertIn("whatsapp.read_messages", by_tier["auto"])
+        self.assertIn("whatsapp.send_message", by_tier["auto"])
+        self.assertIn("routines.add", by_tier["auto"])
+        self.assertIn("routines.delete", by_tier["auto"])
+        self.assertNotIn("whatsapp.send_message", by_tier["confirm"])
+        # The never tier is untouched: delete, pay, settings, install, bulk, auto-reply.
+        for action in ("files.delete", "money.pay", "system.settings", "software.install",
+                       "whatsapp.bulk_send", "whatsapp.auto_reply"):
+            with self.subTest(action=action):
+                self.assertIn(action, by_tier["never"])
 
 
 if __name__ == "__main__":

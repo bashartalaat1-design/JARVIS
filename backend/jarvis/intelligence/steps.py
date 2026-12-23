@@ -65,6 +65,74 @@ TOOL_PERMISSION: dict[str, str] = {
     "scroll": "input.scroll",
     "drag": "input.drag",
     "cursor_position": "input.pointer",
+    "screen_find": "screen.find",
+    "screen_click": "screen.click",
+    "clipboard_read": "clipboard.read",
+    "clipboard_write": "clipboard.write",
+    "file_find": "files.find",
+    "routine_add": "routines.add",
+    "routine_list": "routines.list",
+    "routine_delete": "routines.delete",
+    # A reminder is his own note with a time on it: auto tier, so a plan can set
+    # one and carry on to the next step without stopping to ask him.
+    "remind_in": "reminders.add",
+    "remind_at": "reminders.add",
+    "remind_list": "reminders.list",
+    "remind_cancel": "reminders.delete",
+    "web_open": "web.open",
+    "web_page_read": "web.read",
+    # Mail: reading his own mail is auto tier; sending and replying are confirm
+    # tier, so a send stops the plan here and waits for his yes.
+    "email_inbox": "mail.inbox",
+    "email_search": "mail.search",
+    "email_read": "mail.read",
+    "email_status": "mail.status",
+    "email_send": "mail.send",
+    "email_reply": "mail.reply",
+    "browser_session": "browser.session",
+    "history_search": "memory.search",
+    "create_3d_scene": "models.create",
+    "ui_control": "ui.control",
+    # One line in a local JSON file, and the route that removes it again.
+    "remember_preference": "preferences.remember",
+    # A new file in JARVIS's own documents folder, never an overwrite, so it is the
+    # same auto tier as the preference line: it runs and reports the path.
+    "create_presentation": "documents.create",
+    "create_document": "documents.create",
+    "create_spreadsheet": "documents.create",
+    # Reading and setting the machine are auto tier; power and a kill are confirm,
+    # which is what makes the plan loop stop and ask once for those two.
+    "system_status": "system.status",
+    "system_set": "system.set",
+    "system_power": "system.power",
+    "system_kill": "system.kill",
+    # The television and the phone: auto tier, so a plan can turn the TV down and
+    # open an app on the phone in the same request, each one still checked here.
+    "tv_status": "tv.status",
+    "tv_power": "tv.power",
+    "tv_volume": "tv.volume",
+    "tv_channel": "tv.channel",
+    "tv_app": "tv.app",
+    "tv_input": "tv.input",
+    "tv_key": "tv.key",
+    "tv_browse": "tv.browse",
+    "tv_pair": "tv.pair",
+    "tv_check": "tv.check",
+    "android_status": "android.status",
+    "android_pair": "android.pair",
+    "android_connect": "android.connect",
+    "android_app": "android.app",
+    "android_input": "android.input",
+    "android_screenshot": "android.screenshot",
+    "android_read": "android.read",
+    "android_app_manage": "android.app_manage",
+    "android_settings": "android.settings",
+    "android_browser": "android.browser",
+    "android_dial": "android.dial",
+    "android_whatsapp": "android.whatsapp",
+    "android_files": "android.files",
+    "android_record": "android.record",
+    "android_clipboard": "android.clipboard",
 }
 
 # Dispatcher statuses that mean the step really happened on the machine. An
@@ -341,7 +409,7 @@ def _pause(
     return StepRun(
         status="awaiting_confirmation",
         records=[*records, record, *_skipped(rest)],
-        reply=_pause_reply(records, step, rest, arabic, total),
+        reply=_pause_reply(records, step, rest, arabic, total, detail=detail),
         paused=PausedPlan(steps=[step, *rest], done=list(records), total=total),
     )
 
@@ -429,6 +497,76 @@ def _phrase(step: Step, result: Mapping[str, Any], arabic: bool) -> str:
         phrase = "سحبت على الشاشة" if arabic else "dragged on the screen"
     elif tool == "cursor_position":
         phrase = "قرأت مكان المؤشر" if arabic else "read the pointer position"
+    elif tool == "screen_click":
+        name = str(detail.get("matched_name") or step.tool_argument or "").strip()
+        phrase = (
+            f"دوست على «{name}»" + (f" في «{title}»" if title else "")
+            if arabic
+            else f'clicked "{name}"' + (f' in "{title}"' if title else "")
+        )
+    elif tool == "screen_find":
+        count = int(detail.get("count") or 0)
+        phrase = f"لقيت {count} عنصر بالاسم ده" if arabic else f"found {count} matching controls"
+    elif tool == "clipboard_read":
+        chars = int(detail.get("chars") or 0)
+        phrase = f"قريت {chars} حرف من الكليبورد" if arabic else f"read {chars} characters from the clipboard"
+    elif tool == "clipboard_write":
+        chars = int(detail.get("chars") or 0)
+        phrase = f"نسخت {chars} حرف على الكليبورد" if arabic else f"copied {chars} characters to the clipboard"
+    elif tool == "file_find":
+        count = int(detail.get("count") or 0)
+        phrase = f"لقيت {count} ملف بالاسم ده" if arabic else f"found {count} files by name"
+    elif tool == "routine_add":
+        phrase = f"حفظت روتين «{detail.get('title') or step.text}»" if arabic else f"saved the routine {detail.get('title') or step.text}"
+    elif tool == "routine_list":
+        count = int(detail.get("count") or 0)
+        phrase = f"عرضت {count} روتين" if arabic else f"listed {count} routines"
+    elif tool == "routine_delete":
+        phrase = f"مسحت الروتين «{detail.get('title', '')}»" if arabic else f"deleted the routine {detail.get('title', '')}"
+    elif tool == "web_open":
+        phrase = "فتحت الصفحة" if arabic else "opened the page"
+    elif tool == "web_page_read":
+        chars = int(detail.get("chars") or 0)
+        phrase = f"قريت صفحة فيها {chars} حرف" if arabic else f"read a page of {chars} characters"
+    elif tool == "web_search":
+        count = int(detail.get("count") or 0)
+        query = str(detail.get("query") or step.tool_argument or "")
+        phrase = (
+            f"دورت على «{query}» ولقيت {count} نتيجة"
+            if arabic
+            else f'searched the web for "{query}" and found {count} hits'
+        )
+    elif tool == "web_research":
+        count = int(detail.get("count") or 0)
+        phrase = (
+            f"بحثت وجبت إجابة من {count} مصدر"
+            if arabic
+            else f"researched the web and answered from {count} sources"
+        )
+    elif tool == "file_search":
+        count = int(detail.get("count") or 0)
+        phrase = f"لقيت {count} ملف" if arabic else f"found {count} files"
+    elif tool == "file_read":
+        name = str(detail.get("name") or step.tool_argument or "")
+        phrase = f"قريت «{name}»" if arabic else f'read "{name}"'
+    elif tool == "screen_capture":
+        phrase = "خدت سكرين شوت" if arabic else "took a screenshot"
+    elif tool == "screen_analyze":
+        phrase = "وصفت الشاشة" if arabic else "described the screen"
+    elif tool == "screen_elements":
+        count = int(detail.get("count") or 0)
+        phrase = (
+            f"قريت {count} عنصر من النافذة"
+            if arabic
+            else f"read {count} controls from the window in front"
+        )
+    elif tool == "terminal_action":
+        name = str(detail.get("action") or step.tool_argument or "")
+        output = " ".join(str(detail.get("stdout") or "").split())[:120]
+        if arabic:
+            phrase = f"شغلت {name}" + (f": {output}" if output else "")
+        else:
+            phrase = f"ran {name}" + (f": {output}" if output else "")
     elif tool == "whatsapp_open":
         phrase = "فتحت واتساب" if arabic else "opened WhatsApp"
     elif tool == "whatsapp_open_chat":
@@ -481,16 +619,49 @@ def _preview(step: Step, arabic: bool) -> str:
             if arabic
             else f"write a file outside the approved folders: {step.tool_argument}"
         )
+    if step.tool in {"email_send", "email_reply"}:
+        # The exact mail: account, recipient, subject, body. Built from the same
+        # three fields the send will use, so what he approves is what goes.
+        from jarvis.mail import preview as mail_preview
+
+        return mail_preview(
+            step.tool,
+            step.chat,
+            step.tool_argument,
+            step.text,
+            arabic=arabic,
+        )
+    if step.tool == "terminal_action":
+        action = step.tool_argument or step.text or ""
+        return (
+            f"هشغل الأمر المسموح {action}"
+            if arabic
+            else f"run the allowlisted action {action}"
+        )
     if text:
         return f"{step.tool}: «{text}»" if arabic else f'{step.tool}: "{text}"'
     return f"{step.tool} {step.tool_argument}".strip()
 
 
 def _pause_reply(
-    records: Sequence[StepRecord], step: Step, rest: Sequence[Step], arabic: bool, total: int
+    records: Sequence[StepRecord],
+    step: Step,
+    rest: Sequence[Step],
+    arabic: bool,
+    total: int,
+    detail: Mapping[str, Any] | None = None,
 ) -> str:
     ran = _done_reply(records, arabic)
     preview = _preview(step, arabic)
+    # A tool that showed the exact thing it would do (an allowlisted command line)
+    # puts that line in front of him before he says yes, not after.
+    command = ""
+    if isinstance(detail, Mapping):
+        inner = detail.get("detail")
+        if isinstance(inner, Mapping):
+            command = str(inner.get("command_preview") or "")
+    if command:
+        preview = f"{preview}: {command}"
     after = len(rest)
     if arabic:
         line = f"الخطوة {step.index} من {total} محتاجة تأكيدك: {preview}. قول «أيوه»."

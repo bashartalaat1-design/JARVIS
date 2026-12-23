@@ -96,7 +96,9 @@ class ProviderSelectionTests(unittest.TestCase):
     def test_groq_is_selected_from_config_with_local_fallback(self):
         provider = build_provider(make_settings(jarvis_provider="groq", groq_api_key=GROQ_KEY))
         self.assertEqual(provider.name, "groq")
-        self.assertEqual(provider.model, "openai/gpt-oss-20b")
+        # 0.19.1: the default model is llama-3.3-70b-versatile, because gpt-oss-20b
+        # answered structured requests with empty content and took chat down with it.
+        self.assertEqual(provider.model, "openai/gpt-oss-120b")
         self.assertEqual(provider.fallback.name, "ollama")
         self.assertEqual(provider.selection_notes, [])
 
@@ -302,7 +304,7 @@ class CloudRequestShapeTests(unittest.TestCase):
         payload = transport.calls[0]["payload"]
         self.assertEqual(payload["response_format"]["type"], "json_schema")
         self.assertEqual(payload["response_format"]["json_schema"]["name"], "jarvis_response")
-        self.assertEqual(payload["model"], "openai/gpt-oss-20b")
+        self.assertEqual(payload["model"], "openai/gpt-oss-120b")
 
     def test_groq_json_object_mode_is_available(self):
         transport = FakeTransport(groq_completion('{"goal": "test"}'))

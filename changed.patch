@@ -1,0 +1,1456 @@
+diff --git a/DESKTOP-CONTROL-NOTES-AR.md b/DESKTOP-CONTROL-NOTES-AR.md
+index 13ce995..52df248 100755
+--- a/DESKTOP-CONTROL-NOTES-AR.md
++++ b/DESKTOP-CONTROL-NOTES-AR.md
+@@ -53,12 +53,14 @@ $env:PYTHONPATH = (Join-Path $PWD 'backend')
+ | `افتح شات أحمد` | يكتب الاسم في البحث ويفتحه |
+ | `اقرا آخر الرسايل` | يقرا آخر رسايل الشات المفتوح |
+ | `مين بعتلي؟` | يقول مين بعت وإيه الرسالة وإمتى، من إشعارات ويندوز |
+-| `ابعت لأحمد: أنا جاي` | يقولك «هبعت لـ أحمد: «أنا جاي» — أأكد؟» ولما تقول `أيوه` يبعت |
++| `ابعت لأحمد: أنا جاي` | يبعت على طول، وبعدها يقولك «اتبعتت لـ أحمد: «أنا جاي»» |
+ 
+ ## اللي متأكد منه واللي لسه
+ 
+ - متأكد منه بالاختبارات: فهم الأوامر بالعربي والإنجليزي، درجات الصلاحيات، تخزين الإشعارات،
+-  التأكيد قبل الإرسال (مرة واحدة، وله وقت، ومش بيتكرر)، وتوجيه الشات.
++  بوابة التأكد من الشات قبل الإرسال (لو الشات مش متأكد منه مفيش حرف بيتكتب)، وسطر الـaudit
++  لكل إرسال، وتوجيه الشات. آلية التأكيد الواحد لسه موجودة ومتجرّبة، وبتشتغل تاني لو
++  `whatsapp.send_message` رجعت لدرجة confirm.
+ - مكتوب على واجهة ويندوز الموثقة بس **لسه متجربش على واتساب حقيقي**: لاقطات العناصر،
+   فتح البرنامج، قراءة الرسايل، والإرسال نفسه. متوقع ضبطة واحدة أول تشغيل.
+ - قراءة الرسايل بالـOCR محتاجة `pytesseract` + Tesseract. من غيرهم بيقولك «مش شايف الرسايل»
+@@ -66,6 +68,8 @@ $env:PYTHONPATH = (Join-Path $PWD 'backend')
+ 
+ ## حدود ثابتة
+ 
+-- **تلقائي:** فتح برنامج، فتح شات، قراءة رسايل، قراءة إشعارات، بحث وقراءة ملفات.
+-- **بتأكيد واحد:** أي رسالة بتخرج من الجهاز. التأكيد بيوريك النص بالظبط.
++- **تلقائي:** فتح برنامج، فتح شات، قراءة رسايل، قراءة إشعارات، بحث وقراءة ملفات،
++  وإرسال رسالة واتساب في شات اتأكد منه — الإرسال بيعدي على بوابة التأكد من الشات، ولو
++  الشات مش متأكد منه بيقولك «مبعتتش حاجة» ومفيش حرف بيتكتب، وبعد الإرسال بيقولك بعت إيه لمين.
++- **بتأكيد واحد:** كتابة ملف برة الفولدرات المصرح بيها، وأي إرسال مش واتساب، وأمر التيرمنال.
+ - **ممنوع:** حذف، دفع، تغيير إعدادات النظام، تثبيت برامج، إرسال جماعي، رد تلقائي.
+diff --git a/PERMISSIONS-NOTES-AR.md b/PERMISSIONS-NOTES-AR.md
+new file mode 100644
+index 0000000..207030a
+--- /dev/null
++++ b/PERMISSIONS-NOTES-AR.md
+@@ -0,0 +1,97 @@
++# JARVIS 0.15.0 — مفيش «أأكد؟» غير في الحالات الخطيرة
++
++## اللي طلبته واللي اتعمل
++
++«مش عايز يطلب مني تأكيد غير في الحالات الخطيره خالص». فالإرسال والروتين بقوا auto،
++واللي فاضل في التأكيد هو اللي نتيجته مش باينة قبل ما تحصل.
++
++| الحاجة | قبل | بعد |
++| --- | --- | --- |
++| `ابعت لأحمد: أنا جاي` | «هبعت لـ أحمد: ... — أأكد؟» | يبعت على طول، وبعدها «اتبعتت لـ أحمد: «أنا جاي»» |
++| `routine_add` (احفظ روتين) | وقفة وتأكيد | بيتحفظ على طول |
++| `routine_delete` (امسح روتين) | وقفة وتأكيد | بيتمسح على طول |
++| `terminal_action` | تأكيد واحد + معاينة الأمر | زي ما هو، متغيّرش |
++| `files.write_outside_roots` | تأكيد | زي ما هو |
++| حذف / دفع / إعدادات النظام / تثبيت / إرسال جماعي / رد تلقائي | ممنوع | ممنوع، متغيّرش |
++
++## اللي فضل شغال حوالين الإرسال (ده اللي بيخلي الـauto آمن)
++
++- **بوابة التأكد من الشات هي اللي بتحمي، مش سؤال تاني.** `send_message` بيفتح الشات، وبيرفض
++  إلا لو الهيدر طابق الاسم اللي قلته، وبيرمي `ChatNotVerified` **قبل** ما أي حرف يتكتب.
++- **لو الشات مش متأكد منه:** الرد «مبعتتش حاجة: مش عارف أتأكد إن شات … هو اللي فتح، والرسالة ما
++  اتكتبتش أصلاً»، وحالته `refused`، ومفيش أي إرسال. ده اتضاف له تست مخصوص.
++- **سطر audit لكل إرسال:** `whatsapp_message_sent` (أو `whatsapp_message_unverified`)،
++  و`whatsapp_send_refused` / `whatsapp_send_failed` في الحالتين التانيين. الـpreview اللي كان
++  بيتكتب قبل التأكيد مش بيتكتب في مسار الـauto.
++- **الرد بيقول بعت إيه لمين بعد ما يحصل**، من الكود مش من الموديل.
++
++## البرومبت
++
++قائمة الأدوات بتتبني من التيرز، فعلامة `[confirm]` اتشالت لوحدها من `whatsapp_send_message`
++و`routine_add` و`routine_delete`. واتضاف سطر صريح في القواعد:
++
++> A message and a routine are auto: send it, or save/delete it, then say what went where.
++> Never ask «أأكد؟» and never say you are waiting for a yes.
++
++والرفض بتاع الـnever لسه سطر واحد زي ما هو، وميزانية البرومبت لسه محترمة (4,670 من 4,736 حرف).
++
++## الكود
++
++- `security/permissions.py`: `whatsapp.send_message` و`routines.add` و`routines.delete` بقوا
++  AUTO. `TIER_RULES[CONFIRM]` بقت «ask once, show exactly what will happen…» لأن التأكيد مش بس نص رسالة.
++- `desktop/router.py`: الإرسال بقى في دالة واحدة `_send()` بينده عليها مسار الـauto ومسار التوكن.
++  آلية التوكن (`_prepare_send` / `_confirm` / `cancel_send`) **لسه موجودة ومتجرّبة**: الراوتر بيسأل
++  الـtier، فلو رجّعت `whatsapp.send_message` لـconfirm التأكيد الواحد بيرجع معاه، من غير أي تعديل تاني.
++- `main.py`: `CONFIRM_TIER_TOOLS` بقت مشتقة من الحدود (`tier_for(permission_action(...))`) مش
++  مكتوبة بالإيد، وبقت فاضية دلوقتي. مسار «خطوة تأكيد» في البلان لسه موجود لأول أداة ترجع confirm.
++- `whatsapp/desktop.py`: `ChatNotVerified(WhatsAppError)` عشان الرفض يتقال بجملته الحقيقية.
++- `routines/service.py`: التوثيق بقى يقول إن اللي بيوقف التشغيل هو الخطوة اللي بتسأل (أمر التيرمنال)،
++  مش الرسالة.
++
++## التستات
++
++**801 تست** (كانوا 789 قبل التعديل). نفس الـ4 فشل اللي كانوا موجودين قبل أي حاجة في الشجرة دي
++(وكلهم خاصين بويندوز: استيراد screen clicker، اسمين متشابهين في app launcher، وصوت إنجليزي) —
++يعني مفيش فشل جديد.
++
++اللي اتغير في التستات:
++- `test_permission_tiers.py`: الإرسال والروتين auto، والـconfirm فاضل لكتابة ملف برة الفولدرات والإيميل، والـnever زي ما هو.
++- `test_whatsapp_router.py`: الإرسال بيخرج على طول، سطر الـaudit، **تست إن الشات غير المتأكد بيرفض ومبيبعتش**،
++  وتستات آلية التوكن لسه شغالة عن طريق تثبيت الـtier على confirm.
++- `test_steps.py`: خطوة إرسال جوه بلان مبقتش توقف، ووقفة التأكيد اتجرّبت بتثبيت الـtier.
++- `test_routines.py`: الرسالة جوه روتين بتخرج من غير وقفة، والوقفة اتجرّبت بأمر التيرمنال.
++- `test_wiring_main.py` و`test_tool_wiring.py`: التيرز الجديدة، و`CONFIRM_TIER_TOOLS` فاضية، وإرسال في الشات بيقول بعت إيه لمين.
++
++## الأوامر
++
++اقفل الباك إند القديم الأول بـ Ctrl+C. الزيب مفيهوش فولدر غلاف، فبيفك على `D:\JARVIS` مباشرة:
++
++```
++cd /d D:\Downloads
++powershell -NoProfile -Command "Expand-Archive -Force 'D:\Downloads\JARVIS-permissions-0.15.0.zip' 'D:\JARVIS'"
++cd /d D:\JARVIS
++set PYTHONPATH=D:\JARVIS\backend;D:\JARVIS\tests
++.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -t tests
++.\scripts\start-backend.ps1
++```
++
++الفرونت مش بيتغير. اعمل Refresh للصفحة بس لو مفتوحة.
++
++## البديل لو حبيت تستخدم git
++
++الملف `changed.patch` جوه نفس الـzip. من جوه `D:\JARVIS`:
++
++```
++git apply --check "D:\Downloads\JARVIS-permissions-0.15.0\changed.patch"
++git apply "D:\Downloads\JARVIS-permissions-0.15.0\changed.patch"
++```
++
++(الملفين `changed.patch` و`PERMISSIONS-NOTES-AR.md` لوحدهم مش محتاجين يتطبقوا على الريبو.)
++
++## ملاحظتين
++
++- **لو الصفحة فيها زرار تأكيد للإرسال** (زرار بيبعت `/api/whatsapp/send/confirm`)، الرسالة بقت بتخرج
++  قبل ما توصله، فالزرار هيلاقي «مفيش رسالة مستنية تأكيد». الإرسال نفسه شغال والرد بيقول بعت إيه لمين.
++  الراوتس التلاتة (`/send/preview` و`/send/confirm` و`/send/cancel`) لسه موجودة زي ما هي.
++- **الروتين لسه بيتكرر** زي ما هو؛ اللي اتغير إن حفظه ومسحه مش بيسألوا. والخطوات جواه لسه بتتراجع
++  بتيرها: أمر تيرمنال جواه لسه بيوقف ويستأذن، وأي حذف أو دفع جواه لسه مرفوض.
+diff --git a/WAKE-WORD-NOTES-AR.md b/WAKE-WORD-NOTES-AR.md
+index 87e063e..527e28f 100644
+--- a/WAKE-WORD-NOTES-AR.md
++++ b/WAKE-WORD-NOTES-AR.md
+@@ -108,7 +108,7 @@ curl.exe http://127.0.0.1:8765/api/voice/listen/status
+ - **الصوت مش بيتكتب على الديسك ولا بيطلع من الجهاز.** البَفر في الرام، بيتحوّل نص، وبيتمسح. اللي بيفضل: النص (في الرام) وسطر audit فيه النص نفسه (`voice_transcript`) — كلامك انت، والـ audio مش متسجل في أي مكان (`audio_persisted: false`).
+ - **الأسئلة الصوتية بتتكتب في محادثة `voice`** لوحدها، جنب المحادثات المكتوبة.
+ - **الرد بيتنطق من `/api/voice/speak`** زي ما هو. لو `miniaudio` ناقص، الرد بيتقال في الواجهة والنطق الصوتي بس هو اللي بيقف، وده بيظهر في `missing_optional`.
+-- **الصلاحيات زي ما هي:** النص بيتحوّل لطلب، والطلب بيعدّي على نفس الـ tiers. حاجة محتاجة تأكيد (زي إرسال رسالة) مش هتتنفذ من الصوت لوحدها.
++- **الصلاحيات زي ما هي:** النص بيتحوّل لطلب، والطلب بيعدّي على نفس الـ tiers. حاجة محتاجة تأكيد (زي كتابة ملف برة الفولدرات أو أمر تيرمنال) مش هتتنفذ من الصوت لوحدها. إرسال رسالة واتساب تلقائي زي الكتابة، وبيعدي على نفس بوابة التأكد من الشات.
+ 
+ ## 7) التستات
+ 
+diff --git a/backend/jarvis/api/desktop_routes.py b/backend/jarvis/api/desktop_routes.py
+index d439199..0c28b0d 100755
+--- a/backend/jarvis/api/desktop_routes.py
++++ b/backend/jarvis/api/desktop_routes.py
+@@ -82,6 +82,10 @@ def whatsapp_messages(limit: int = Query(default=10, ge=1, le=30)) -> dict[str,
+     return _http(state.assistant.read_messages(limit))
+ 
+ 
++# Sending is auto tier: this route sends, and the reply names the chat and the exact
++# text. The name stays for the page that already calls it, and the two routes below
++# stay because the boundary still has a confirm tier: if whatsapp.send_message ever
++# goes back to it, prepare_send arms a token again and these are how it is spent.
+ @router.post("/api/whatsapp/send/preview")
+ def whatsapp_send_preview(payload: WhatsAppSendPreviewRequest) -> dict[str, Any]:
+     return _http(state.assistant.prepare_send(payload.chat, payload.text))
+@@ -92,7 +96,7 @@ def whatsapp_send_confirm(payload: WhatsAppSendConfirmRequest) -> dict[str, Any]
+     if not payload.confirmed:
+         raise HTTPException(
+             status_code=403,
+-            detail="Sending a message needs one explicit confirmation covering the exact text.",
++            detail="Confirming a send needs confirmed=true; without an armed token there is nothing to confirm.",
+         )
+     return _http(state.assistant.confirm_send(payload.token))
+ 
+diff --git a/backend/jarvis/desktop/capabilities.py b/backend/jarvis/desktop/capabilities.py
+index 1f0425f..7d02606 100755
+--- a/backend/jarvis/desktop/capabilities.py
++++ b/backend/jarvis/desktop/capabilities.py
+@@ -70,8 +70,8 @@ CAPABILITIES: tuple[Capability, ...] = (
+     Capability(
+         tool="whatsapp_send_message",
+         action="whatsapp.send_message",
+-        what_ar="يبعت رسالة في واتساب بعد تأكيد واحد، ويقوله نص الرسالة بالظبط",
+-        what_en="sends a WhatsApp message after one confirmation that shows the exact text",
++        what_ar="يبعت رسالة في واتساب، ويقوله بعت إيه لمين بعد ما تتبعت",
++        what_en="sends a WhatsApp message, then says exactly what went to which chat",
+         example_ar="ابعت لأحمد: أنا جاي",
+         arguments=("chat", "text"),
+     ),
+diff --git a/backend/jarvis/desktop/router.py b/backend/jarvis/desktop/router.py
+index 19fb3ff..b1cb703 100755
+--- a/backend/jarvis/desktop/router.py
++++ b/backend/jarvis/desktop/router.py
+@@ -4,7 +4,8 @@ Order of work, cheapest and safest first:
+ 
+ 1. A pending confirmation is settled by "أيوه" or "لأ". No model involved.
+ 2. Deterministic intents ("افتح واتساب", "ابعت لأحمد: ...", "مين بعتلي")
+-   are resolved in code. Sending still needs the confirmation step.
++   are resolved in code. A send goes out through the controller's verified-chat
++   gate, and the reply says exactly what went to which chat.
+ 3. Anything else goes to the local model once, as a structured tool request,
+    and the answer is dispatched through the same permission boundary.
+ 
+@@ -29,7 +30,7 @@ from jarvis.desktop.intents import parse_intent
+ from jarvis.intelligence.prompts import build_system_prompt, tool_request_instructions
+ from jarvis.notifications.service import NotificationsUnavailable
+ from jarvis.security.permissions import ActionTier, decide
+-from jarvis.whatsapp.desktop import WhatsAppError, WhatsAppUnavailable
++from jarvis.whatsapp.desktop import ChatNotVerified, WhatsAppError, WhatsAppUnavailable
+ 
+ 
+ class ToolDecision(BaseModel):
+@@ -368,8 +369,18 @@ class AssistantRouter:
+             lines.append("(مقروءة من صورة الشاشة، فممكن يكون فيها أخطاء.)")
+         return self._result("\n".join(lines), action="whatsapp.read_messages", executed=True, detail=result)
+ 
+-    # -- sending, with one confirmation -----------------------------------
++    # -- sending -----------------------------------------------------------
+     def _prepare_send(self, chat: str, text: str) -> dict[str, Any]:
++        """Send the message now, or arm one token when the boundary says confirm.
++
++        Sending is auto tier: he already named the chat and said the words, so a
++        second question is only a thing to click through. What keeps it safe is
++        inside the controller, not in front of it: ``send_message`` opens the chat,
++        refuses unless the header matches the name he gave, and types nothing when
++        it does not. The token flow below is still here and still tested, because
++        the router obeys the tier instead of restating it: put the tier back to
++        confirm and the one confirmation comes back with it.
++        """
+         chat = (chat or "").strip()
+         text = (text or "").strip()
+ 
+@@ -389,6 +400,8 @@ class AssistantRouter:
+         decision = decide("whatsapp.send_message", confirmed=False)
+         if not decision.allowed and decision.tier is ActionTier.NEVER:
+             return self._result(decision.reason, action="whatsapp.send_message", status="refused")
++        if decision.tier is not ActionTier.CONFIRM:
++            return self._send_now(chat, text)
+ 
+         token = secrets.token_urlsafe(24)
+         now = time.monotonic()
+@@ -448,30 +461,71 @@ class AssistantRouter:
+         if not decision.allowed:
+             return self._result(decision.reason, action="whatsapp.send_message", status="refused")
+ 
++        return self._send(current.chat, current.text)
++
++    def _send_now(self, chat: str, text: str) -> dict[str, Any]:
++        """Auto tier: send it, and say afterwards exactly what went to which chat."""
++        return self._send(chat, text)
++
++    def _send(self, chat: str, text: str) -> dict[str, Any]:
++        """The one place a message leaves the machine, whichever tier allowed it.
++
++        The verified-chat gate is the controller's, and it raises before a
++        character is typed. So a chat that cannot be confirmed is a refusal with
++        nothing sent, not a send that might have reached the wrong person.
++        """
+         try:
+-            result = self.whatsapp.send_message(current.text, current.chat)
++            result = self.whatsapp.send_message(text, chat)
++        except ChatNotVerified as exc:
++            self._audit("whatsapp_send_refused", {"chat": chat[:80], "reason": _clip(str(exc), 200)})
++            return self._result(
++                f"مبعتتش حاجة: مش عارف أتأكد إن شات {chat} هو اللي فتح، "
++                "والرسالة ما اتكتبتش أصلاً. افتح الشات بنفسك أو قولي اسمه بالظبط وأنا أجرب تاني.",
++                action="whatsapp.send_message",
++                status="refused",
++                detail={"chat": chat, "reason": "chat_not_verified"},
++            )
+         except (WhatsAppUnavailable, WhatsAppError) as exc:
++            self._audit("whatsapp_send_failed", {"chat": chat[:80], "reason": _clip(str(exc), 200)})
+             return self._result(
+                 f"محاولتش أبعت: {_clip(str(exc), 240)}",
+                 action="whatsapp.send_message",
+                 status="failed",
+             )
+ 
+-        if result.get("sent"):
+-            self._last_chat = current.chat
++        sent = bool(result.get("sent"))
++        self._audit(
++            "whatsapp_message_sent" if sent else "whatsapp_message_unverified",
++            {
++                "chat": chat[:80],
++                "chars": len(text),
++                "verified_by": str(result.get("verified_by") or ""),
++            },
++        )
++        if sent:
++            self._last_chat = chat
+             return self._result(
+-                f"اتبعتت لـ {current.chat}: «{_clip(current.text, 120)}».",
++                f"اتبعتت لـ {chat}: «{_clip(text, 120)}».",
+                 action="whatsapp.send_message",
+                 executed=True,
+-                detail={"chat": current.chat, "chars": len(current.text)},
++                detail={"chat": chat, "chars": len(text)},
+             )
+         return self._result(
+-            f"ضغطت Enter بس مش متأكد إن الرسالة اتبعتت لـ {current.chat}. بص على الشات.",
++            f"ضغطت Enter بس مش متأكد إن الرسالة اتبعتت لـ {chat}. بص على الشات.",
+             action="whatsapp.send_message",
+             status="unverified",
+             detail=result,
+         )
+ 
++    def _audit(self, event: str, detail: dict[str, Any]) -> None:
++        """One audit row. A log that is down never stops a send being reported."""
++        if self.audit is None:
++            return
++        try:
++            self.audit.record(event, detail)
++        except Exception:
++            pass
++
+     def _cancel(self, pending: PendingSend) -> dict[str, Any]:
+         with self._lock:
+             self._pending = None
+@@ -534,7 +588,7 @@ class AssistantRouter:
+     def _capabilities(self) -> dict[str, Any]:
+         return self._result(
+             "أعرف أفتح واتساب، وأفتح شات باسم، وأقرا آخر الرسايل، وأقولك مين بعتلك "
+-            "من إشعارات ويندوز. وببعت رسالة بعد تأكيد واحد بيوريك النص بالظبط. "
++            "من إشعارات ويندوز. وببعت الرسالة على طول وأقولك بعتت إيه لمين. "
+             "الحذف والدفع وتغيير إعدادات الجهاز وتثبيت البرامج مش بعملها.",
+             action="answer",
+         )
+diff --git a/backend/jarvis/intelligence/prompts.py b/backend/jarvis/intelligence/prompts.py
+index ca075f0..3c20621 100755
+--- a/backend/jarvis/intelligence/prompts.py
++++ b/backend/jarvis/intelligence/prompts.py
+@@ -60,6 +60,7 @@ HARD RULES:
+ - A question, or «ابحث عن X» / «اعمل بحث عن X», uses web_research: answer in prose, two or three sentences, sources at the end. Never a bare list of links.
+ - Never tell him you cannot do something in the list above: if a tool covers it, use it.
+ - «فكرني» / «ذكرني»: remind_in for a delay, remind_at for a clock time; it fires once. Never say you cannot remind him, and never send him to the Windows alarm or the Clock app.
++- A message and a routine are auto: send it, or save/delete it, then say what went where. Never ask «أأكد؟» and never say you are waiting for a yes.
+ - NEVER CLAIM WHAT DID NOT HAPPEN: never claim you opened, ran, searched, sent or changed anything; you name the tool, the backend runs it. Say it was done only if a tool result here says so; if it failed, say so and what to try.
+ - WHAT YOU CANNOT DO YET: run arbitrary shell or PowerShell, delete or move files, pay, email, install software, change settings. The keyboard never goes into the Windows secure desktop (UAC, lock screen) or a password field; refuse in one sentence with the safe alternative.
+ - FIELDS: an answer sets "tool" to "none"; never put tool names or JSON in "reply". Return only JSON matching the schema.
+diff --git a/backend/jarvis/main.py b/backend/jarvis/main.py
+index a2affca..69ed19a 100755
+--- a/backend/jarvis/main.py
++++ b/backend/jarvis/main.py
+@@ -73,6 +73,7 @@ from jarvis.intelligence.steps import (
+     PendingPlans,
+     StepRun,
+     cancelled_reply,
++    permission_action,
+     run_steps,
+     steps_from_turn,
+ )
+@@ -101,7 +102,12 @@ from jarvis.screen.controls import UIInspectionError, inspect_foreground_window
+ from jarvis.screen.clicker import SafeUIClicker, UIClickError
+ from jarvis.screen.input import InputController, TOOL_ACTIONS, describe_input
+ from jarvis.screen.vision import VisionService, VisionUnavailable
+-from jarvis.security.permissions import authorize_terminal_action, is_terminal_action_allowed
++from jarvis.security.permissions import (
++    ActionTier,
++    authorize_terminal_action,
++    is_terminal_action_allowed,
++    tier_for,
++)
+ from jarvis.terminal.service import SafeTerminal
+ from jarvis.voice.listener import WakeWordListener
+ from jarvis.voice.tts import VoiceUnavailable, synthesize_speech
+@@ -138,7 +144,7 @@ async def lifespan(_: FastAPI):
+ 
+ app = FastAPI(
+     title="JARVIS API",
+-    version="0.14.0",
++    version="0.15.0",
+     description=(
+         "Local-first bilingual desktop assistant: app launcher, WhatsApp Desktop control through UI "
+         "Automation, Windows message notifications, permission tiers, file actions with undo, a browser "
+@@ -402,10 +408,6 @@ EXTRA_TOOL_ROUTES: dict[str, str] = {
+     "screen_elements": "screen",
+ }
+ 
+-# Saving or deleting a routine changes what the machine does later, so it is a
+-# confirm-tier step: the plan loop stops and asks once, and his yes resumes it.
+-CONFIRM_TIER_TOOLS = frozenset({"routine_add", "routine_delete"})
+-
+ 
+ def run_extra_tool(
+     tool: str,
+@@ -943,6 +945,19 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, object]], dict[str, object]]] = {
+     },
+ }
+ 
++# The chat tools whose permission tier is confirm: each one runs as a one-step
++# plan, so the loop stops and asks once and his yes resumes it, instead of a second
++# confirmation mechanism that could disagree with the first. Read from the
++# boundary rather than listed here, so moving a tool's tier moves it in and out of
++# this path on its own. Nothing is in it today: a WhatsApp send and a routine save
++# or delete are auto tier, and terminal_action has its own preview token and its
++# own branch below.
++CONFIRM_TIER_TOOLS = frozenset(
++    name
++    for name in TOOL_HANDLERS
++    if name != "terminal_action" and tier_for(permission_action(name)) is ActionTier.CONFIRM
++)
++
+ 
+ # --------------------------------------------------------------------------- replies
+ def describe_web_search(result: dict[str, object], *, arabic: bool = True) -> str:
+@@ -1491,21 +1506,13 @@ def dispatch_step(step: dict[str, object]) -> dict[str, object]:
+ 
+     ``run_tool`` is the one place a tool name becomes a call: the launcher (auto
+     tier, audited), the desktop controller for WhatsApp and the notifications (so
+-    the send token and its one confirmation are the same ones), the keyboard and
+-    mouse layer (with ``_LAST_OPENED_APP`` as the window, so typing lands in the app
+-    the previous step opened), and the web, file and screen services. A name no
+-    tool answers comes back ``not_executed``, which the loop reports instead of
+-    claiming it ran.
++    a send goes through the same verified-chat gate and the same audit row as one
++    typed in chat), the keyboard and mouse layer (with ``_LAST_OPENED_APP`` as the
++    window, so typing lands in the app the previous step opened), and the web, file
++    and screen services. A name no tool answers comes back ``not_executed``, which
++    the loop reports instead of claiming it ran.
+     """
+     tool = str(step.get("tool") or "")
+-    if tool == "whatsapp_send_message" and step.get("confirmed"):
+-        # He said yes to the exact text the loop showed him. Prepare arms the
+-        # single-use token and confirm spends it: the same two calls a one-tool
+-        # turn makes, with his yes already in hand.
+-        prepared = state.assistant.prepare_send(str(step.get("chat") or ""), str(step.get("text") or ""))
+-        if str(prepared.get("status") or "") == "awaiting_confirmation":
+-            return state.assistant.confirm_send(None)
+-        return prepared
+     return run_tool(tool, step)
+ 
+ 
+@@ -1746,8 +1753,9 @@ def chat(payload: ChatRequest) -> dict[str, object]:
+         # now and the reply says what actually happened. No confirmation, ever.
+         return _input_answer(run_input_tool(tool, turn), message, payload.conversation_id)
+     elif tool in CONFIRM_TIER_TOOLS:
+-        # Saving or deleting a routine changes what the machine does later, so it
+-        # goes through the plan loop: it pauses, asks once, and his yes resumes it.
++        # A confirm-tier tool goes through the plan loop: it pauses, asks once, and
++        # his yes resumes it. Nothing is confirm tier today; the branch stays so the
++        # next one is wired by its tier alone.
+         return _confirm_tier_turn(tool, turn, message, payload.conversation_id)
+     elif tool in EXTRA_TOOL_ROUTES:
+         # Screen clicks by name, the clipboard, the file name and content search, the
+diff --git a/backend/jarvis/routines/service.py b/backend/jarvis/routines/service.py
+index ce329db..ceedd10 100644
+--- a/backend/jarvis/routines/service.py
++++ b/backend/jarvis/routines/service.py
+@@ -13,9 +13,12 @@ Three rules, all enforced here:
+   installing or shutting the machine down never becomes a scheduled job. The
+   pre-check is a keyword test on the sentence (documented below), and the real
+   guarantee is that the steps themselves are checked again at run time.
+-* a confirm-tier step inside a routine still stops the run and waits for his yes.
+-  The run is recorded as ``awaiting_confirmation`` with the exact text it would
+-  send, and ``confirm()`` resumes it once he says yes.
++* a step that asks before it runs still stops the run and waits for his yes: the
++  allowlisted terminal command, or any step a future confirm tier covers. The run
++  is recorded as ``awaiting_confirmation`` with the exact thing it would do, and
++  ``confirm()`` resumes it once he says yes. A message the routine sends does not
++  stop the run: sending is auto tier, and it goes through the same verified-chat
++  gate as one typed in chat.
+ * the schedule comes from the model already structured (``{when: "08:00", days:
+   [0-6] or "daily"}``). This module validates and normalises that; it does not try
+   to understand a sentence, because a wrong guess here means a job at 3 AM.
+diff --git a/backend/jarvis/security/permissions.py b/backend/jarvis/security/permissions.py
+index 98fba66..1fd264b 100755
+--- a/backend/jarvis/security/permissions.py
++++ b/backend/jarvis/security/permissions.py
+@@ -6,11 +6,15 @@ by reading one file.
+ 
+ Tiers
+ -----
+-AUTO    Low risk, reversible, and nothing leaves the machine. JARVIS runs it
+-        immediately and reports what it did. No confirmation, no prompt.
+-CONFIRM One explicit approval from the user, covering the exact text that will
+-        be sent. The approval is a single-use token that expires, and the text
+-        is bound to the token so it cannot change between approval and send.
++AUTO    Reversible, and the worst case is something he can see and undo. JARVIS
++        runs it immediately and reports what it did. No confirmation, no prompt.
++        A message he asked for is here too: it is gated by the verified-chat
++        check, it refuses when the chat cannot be confirmed, it writes its audit
++        row, and the reply says exactly what went out and to whom afterwards.
++CONFIRM The few actions whose result he cannot see coming: writing a file outside
++        the approved folders, a send that is not a WhatsApp message, and a
++        terminal command. One explicit approval, bound to the exact thing that
++        will happen, on a single-use token that expires.
+ NEVER   Destructive, financial, or system-level. Refused with a short sentence.
+         There is no override flag and no confirmation that unlocks it.
+ 
+@@ -75,6 +79,12 @@ ACTION_TIERS: dict[str, ActionTier] = {
+     # only the steps he saved, each one still checked against its own tier.
+     "routines.list": ActionTier.AUTO,
+     "routines.run": ActionTier.AUTO,
++    # Saving a routine and taking one back are a note to the clock, not an action
++    # on the machine: the steps it runs keep their own tiers, so a routine that
++    # pays or deletes is still refused when it runs, and a message it sends goes
++    # through the same verified-chat gate as one he asked for himself.
++    "routines.add": ActionTier.AUTO,
++    "routines.delete": ActionTier.AUTO,
+     # A reminder is a note to himself on this machine: setting one, reading the
+     # list and taking one back are the same click, they leave nothing behind, and
+     # nothing about them is irreversible. So all three are auto tier.
+@@ -100,16 +110,21 @@ ACTION_TIERS: dict[str, ActionTier] = {
+     "input.scroll": ActionTier.AUTO,
+     "input.drag": ActionTier.AUTO,
+     "input.pointer": ActionTier.AUTO,
+-    # ---- CONFIRM: anything that leaves the machine or speaks as the user ---
+-    "whatsapp.send_message": ActionTier.CONFIRM,
++    # A message he asked for, in the chat he named, is auto tier. What makes a
++    # send safe is not a second question after he already said what he wanted: it
++    # is the verified-chat gate inside the controller (open_chat must report the
++    # right chat before a character is typed), the refusal when that check fails,
++    # the audit row, and the reply that names the chat and the exact text after
++    # the fact. The confirmation machinery stays in the router for the day this
++    # tier goes back to confirm; the tier is what decides, not the router.
++    "whatsapp.send_message": ActionTier.AUTO,
++    # ---- CONFIRM: the result he cannot see coming --------------------------
+     "email.send": ActionTier.CONFIRM,
+     "message.send": ActionTier.CONFIRM,
+     "files.write_outside_roots": ActionTier.CONFIRM,
+-    # A routine changes what the machine does later, when nobody is watching, so
+-    # saving or removing one asks once. Listing them is just reading. The steps a
+-    # routine runs keep their own tiers, so a send inside a routine still stops.
+-    "routines.add": ActionTier.CONFIRM,
+-    "routines.delete": ActionTier.CONFIRM,
++    # His yes to a routine run that stopped at a confirm-tier step. Nothing is
++    # confirm tier inside a routine today; this is the action that resumes one
++    # that is, so a run cannot be resumed without it.
+     "routines.confirm": ActionTier.CONFIRM,
+     # ---- NEVER ------------------------------------------------------------
+     "files.delete": ActionTier.NEVER,
+@@ -134,7 +149,7 @@ ACTION_TIERS: dict[str, ActionTier] = {
+ 
+ TIER_RULES: dict[ActionTier, str] = {
+     ActionTier.AUTO: "run it now and say what you did; do not ask for permission",
+-    ActionTier.CONFIRM: "ask once, show the exact text, and send only after the user says yes",
++    ActionTier.CONFIRM: "ask once, show exactly what will happen, and act only after the user says yes",
+     ActionTier.NEVER: "refuse in one short sentence and offer a safe alternative",
+ }
+ 
+diff --git a/backend/jarvis/whatsapp/desktop.py b/backend/jarvis/whatsapp/desktop.py
+index 2a8c66a..a30fc59 100755
+--- a/backend/jarvis/whatsapp/desktop.py
++++ b/backend/jarvis/whatsapp/desktop.py
+@@ -40,6 +40,15 @@ class WhatsAppError(RuntimeError):
+     """A step of a WhatsApp action failed and nothing further was attempted."""
+ 
+ 
++class ChatNotVerified(WhatsAppError):
++    """The chat could not be confirmed as the one he named, so nothing was typed.
++
++    It is a subclass of ``WhatsAppError`` so every caller that already treats a
++    failed send as a failure keeps doing that, and its own type so the reply can
++    say the true thing: the message never left, because the chat was not checked.
++    """
++
++
+ WINDOW_TITLE = re.compile(r"whatsapp", re.IGNORECASE)
+ SEARCH_HINTS = re.compile(r"(search|بحث|ابحث|type to search|search or start)", re.IGNORECASE)
+ MESSAGE_HINTS = re.compile(r"(type a message|اكتب رسال|type a message|message|رساله|رسالة)", re.IGNORECASE)
+@@ -588,7 +597,7 @@ class WhatsAppDesktop:
+         }
+ 
+     def send_message(self, text: str, chat: str | None = None) -> dict[str, Any]:
+-        """Send one message. The caller must already hold a confirmed token.
++        """Send one message now. The caller has already decided the message may go.
+ 
+         The message goes out the way a person types it: open the chat, put the
+         cursor in the composer, type the exact text, press Enter. WhatsApp's
+@@ -608,7 +617,7 @@ class WhatsAppDesktop:
+             window = self.ensure_open()
+             self._verify_foreground(window)
+             if not opened.get("verified"):
+-                raise WhatsAppError(
++                raise ChatNotVerified(
+                     "The chat could not be confirmed, so nothing was typed or sent. "
+                     f'Opened header was "{str(opened.get("header") or "")[:40]}".'
+                 )
+diff --git a/tests/fakes.py b/tests/fakes.py
+index aab4e96..060c17a 100755
+--- a/tests/fakes.py
++++ b/tests/fakes.py
+@@ -1,12 +1,23 @@
+ """Test doubles for the WhatsApp controller, the notification store and the model."""
+ from __future__ import annotations
+ 
++from jarvis.whatsapp.desktop import ChatNotVerified
++
+ 
+ class FakeWhatsApp:
+-    def __init__(self, sent: bool = True, error: Exception | None = None):
++    """The controller, with the same gate the real one has.
++
++    ``send_message`` refuses a chat it cannot confirm exactly the way
++    ``WhatsAppDesktop`` does: it raises ``ChatNotVerified`` before anything is
++    typed. So a test can ask "what happens when the chat is not the one he named"
++    and get the real answer instead of a fake that always sends.
++    """
++
++    def __init__(self, sent: bool = True, error: Exception | None = None, verified: bool = True):
+         self.calls: list[tuple] = []
+         self.sent = sent
+         self.error = error
++        self.verified = verified
+ 
+     def ensure_open(self):
+         self.calls.append(("ensure_open",))
+@@ -14,7 +25,13 @@ class FakeWhatsApp:
+ 
+     def open_chat(self, name):
+         self.calls.append(("open_chat", name))
+-        return {"status": "opened", "chat": name, "header": name, "verified": True, "search_results": [name]}
++        return {
++            "status": "opened" if self.verified else "opened_unverified",
++            "chat": name,
++            "header": name if self.verified else "نتايج البحث",
++            "verified": self.verified,
++            "search_results": [name],
++        }
+ 
+     def read_messages(self, limit=10):
+         self.calls.append(("read_messages", limit))
+@@ -27,6 +44,12 @@ class FakeWhatsApp:
+         }
+ 
+     def send_message(self, text, chat=None):
++        if chat and not self.verified:
++            self.calls.append(("send_blocked", chat))
++            raise ChatNotVerified(
++                "The chat could not be confirmed, so nothing was typed or sent. "
++                'Opened header was "نتايج البحث".'
++            )
+         self.calls.append(("send_message", chat, text))
+         if self.error is not None:
+             raise self.error
+@@ -40,6 +63,10 @@ class FakeWhatsApp:
+     def sent_messages(self):
+         return [call for call in self.calls if call[0] == "send_message"]
+ 
++    def typed_anything(self):
++        """True when a message reached the composer, even one that was then blocked."""
++        return any(call[0] in {"send_message", "send_blocked"} for call in self.calls)
++
+ 
+ class FakeNotifications:
+     def __init__(self, items=None, access="allowed", error=""):
+@@ -54,6 +81,22 @@ class FakeNotifications:
+         return {"access": self.access, "last_error": self.error}
+ 
+ 
++class FakeAudit:
++    """The audit log, as a list: the events, in the order they were written."""
++
++    def __init__(self):
++        self.events: list[tuple[str, dict]] = []
++
++    def record(self, event_type, details):
++        self.events.append((event_type, dict(details or {})))
++
++    def names(self):
++        return [name for name, _ in self.events]
++
++    def find(self, name):
++        return [details for event, details in self.events if event == name]
++
++
+ class FakeLLM:
+     def __init__(self, decision=None, error: Exception | None = None):
+         self.decision = decision
+diff --git a/tests/test_chat_router.py b/tests/test_chat_router.py
+index 9ac3064..33a601b 100755
+--- a/tests/test_chat_router.py
++++ b/tests/test_chat_router.py
+@@ -34,20 +34,21 @@ class ModelTurnTests(unittest.TestCase):
+         self.assertIn(("open_chat", "سارة"), whatsapp.calls)
+         self.assertTrue(result["executed"])
+ 
+-    def test_model_tool_request_to_send_still_needs_confirmation(self):
++    def test_a_model_tool_request_to_send_goes_out_without_asking(self):
+         whatsapp = FakeWhatsApp()
+         llm = FakeLLM(
+             {"action": "whatsapp_send_message", "chat": "سارة", "text": "هتأخر نص ساعة", "reply": "هبعتلها."}
+         )
+         router = build(llm, whatsapp)
++
+         result = router.handle("ممكن تقول لسارة إني هتأخر نص ساعة")
+-        self.assertEqual(result["status"], "awaiting_confirmation")
+-        self.assertEqual(whatsapp.sent_messages(), [])
+-        self.assertIn("هتأخر نص ساعة", result["reply"])
+ 
+-        confirmed = router.handle("تمام")
+-        self.assertTrue(confirmed["executed"])
++        self.assertTrue(result["executed"])
+         self.assertEqual(whatsapp.sent_messages(), [("send_message", "سارة", "هتأخر نص ساعة")])
++        # The reply is written by the router from what happened, not by the model.
++        self.assertIn("سارة", result["reply"])
++        self.assertIn("هتأخر نص ساعة", result["reply"])
++        self.assertNotIn("أأكد", result["reply"])
+ 
+     def test_model_refusal_is_passed_through(self):
+         llm = FakeLLM({"action": "refuse", "reply": "الحذف مش من ضمن اللي بعمله.", "chat": "", "text": ""})
+@@ -89,6 +90,18 @@ class ModelTurnTests(unittest.TestCase):
+         self.assertIn("never", system_prompt)
+         self.assertNotIn("no model-callable", system_prompt)
+ 
++    def test_the_prompt_does_not_mark_a_send_or_a_routine_as_needing_a_yes(self):
++        """The tool list is built from the tiers, so the marker goes away by itself."""
++        llm = FakeLLM({"action": "answer", "reply": "تمام", "chat": "", "text": ""})
++        build(llm).handle("سؤال")
++        system_prompt = llm.last_messages[0]["content"]
++
++        for line in system_prompt.splitlines():
++            if line.startswith(("- whatsapp_send_message", "- routine_add", "- routine_delete")):
++                with self.subTest(line=line):
++                    self.assertNotIn("[confirm]", line)
++        self.assertIn("Never ask «أأكد؟»", system_prompt)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_permission_tiers.py b/tests/test_permission_tiers.py
+index 913fd45..c900106 100755
+--- a/tests/test_permission_tiers.py
++++ b/tests/test_permission_tiers.py
+@@ -26,13 +26,27 @@ class PermissionTierTests(unittest.TestCase):
+             with self.subTest(action=action):
+                 self.assertTrue(decide(action).allowed)
+ 
+-    def test_sending_needs_one_confirmation(self):
+-        without = decide("whatsapp.send_message")
+-        self.assertFalse(without.allowed)
+-        self.assertIs(without.tier, ActionTier.CONFIRM)
++    def test_sending_a_message_runs_without_asking(self):
++        """He already named the chat and said the words; the gate is the chat check."""
++        decision = decide("whatsapp.send_message")
+ 
+-        with_confirmation = decide("whatsapp.send_message", confirmed=True)
+-        self.assertTrue(with_confirmation.allowed)
++        self.assertTrue(decision.allowed)
++        self.assertIs(decision.tier, ActionTier.AUTO)
++
++    def test_saving_and_deleting_a_routine_run_without_asking(self):
++        for action in ("routines.add", "routines.delete"):
++            with self.subTest(action=action):
++                decision = decide(action)
++                self.assertTrue(decision.allowed)
++                self.assertIs(decision.tier, ActionTier.AUTO)
++
++    def test_the_confirm_tier_keeps_the_actions_he_cannot_see_coming(self):
++        for action in ("files.write_outside_roots", "email.send", "message.send"):
++            with self.subTest(action=action):
++                without = decide(action)
++                self.assertFalse(without.allowed)
++                self.assertIs(without.tier, ActionTier.CONFIRM)
++                self.assertTrue(decide(action, confirmed=True).allowed)
+ 
+     def test_never_tier_cannot_be_confirmed(self):
+         for action in ("files.delete", "money.pay", "system.settings", "software.install"):
+@@ -51,16 +65,24 @@ class PermissionTierTests(unittest.TestCase):
+                 self.assertIn(item.action, ACTION_TIERS)
+                 self.assertIs(item.tier, ACTION_TIERS[item.action])
+ 
+-    def test_only_sending_is_confirm_among_whatsapp_tools(self):
++    def test_no_whatsapp_tool_asks_for_confirmation(self):
+         confirm_tools = [item.tool for item in CAPABILITIES if item.tier is ActionTier.CONFIRM]
+-        self.assertEqual(confirm_tools, ["whatsapp_send_message"])
++        self.assertEqual(confirm_tools, [])
+ 
+     def test_boundary_is_describable_for_audit(self):
+         rows = describe_tiers()
+         self.assertEqual([row["tier"] for row in rows], ["auto", "confirm", "never"])
+-        auto_actions = dict((row["tier"], row["actions"]) for row in rows)["auto"]
+-        self.assertIn("whatsapp.read_messages", auto_actions)
+-        self.assertNotIn("whatsapp.send_message", auto_actions)
++        by_tier = dict((row["tier"], row["actions"]) for row in rows)
++        self.assertIn("whatsapp.read_messages", by_tier["auto"])
++        self.assertIn("whatsapp.send_message", by_tier["auto"])
++        self.assertIn("routines.add", by_tier["auto"])
++        self.assertIn("routines.delete", by_tier["auto"])
++        self.assertNotIn("whatsapp.send_message", by_tier["confirm"])
++        # The never tier is untouched: delete, pay, settings, install, bulk, auto-reply.
++        for action in ("files.delete", "money.pay", "system.settings", "software.install",
++                       "whatsapp.bulk_send", "whatsapp.auto_reply"):
++            with self.subTest(action=action):
++                self.assertIn(action, by_tier["never"])
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_routines.py b/tests/test_routines.py
+index 2bb16fd..47490bd 100644
+--- a/tests/test_routines.py
++++ b/tests/test_routines.py
+@@ -196,24 +196,54 @@ class ServiceTests(unittest.TestCase):
+         self.assertEqual(self.service.run_due(now_at(7, 30)), [])
+         self.assertEqual(self.dispatcher.calls, [])
+ 
+-    def test_a_confirm_tier_step_pauses_the_run_and_waits(self):
+-        self.service.planner = planner_for({"tool": "whatsapp_send_message", "chat": "أحمد", "text": "أهلاً"})
+-        self.service.add("ابعت لأحمد أهلاً", "08:00 daily")
++    def test_a_step_that_asks_for_confirmation_pauses_the_run_and_waits(self):
++        """The one step that still asks is the allowlisted command, not a message.
++
++        A routine's steps keep their own tiers, and ``terminal_action`` is the tool
++        whose dispatcher shows the exact command line and waits for his yes.
++        """
++        self.service.planner = planner_for({"tool": "terminal_action", "tool_argument": "python_version"})
++        self.service.dispatch = FakeDispatcher(
++            {
++                "status": "confirmation_required",
++                "action": "terminal.diagnostic",
++                "detail": {"command_preview": "python --version"},
++            }
++        )
++        self.service.add("قولي نسخة بايثون", "08:00 daily")
+         runs = self.service.run_due(now_at(8, 1))
+         self.assertEqual(runs[0].status, "awaiting_confirmation")
+         self.assertEqual(self.dispatcher.calls, [])
+         self.assertIn(runs[0].routine_id, self.service.pending)
+ 
+     def test_his_yes_resumes_the_paused_run(self):
+-        self.service.planner = planner_for({"tool": "whatsapp_send_message", "chat": "أحمد", "text": "أهلاً"})
+-        self.service.add("ابعت لأحمد أهلاً", "08:00 daily")
++        self.service.planner = planner_for({"tool": "terminal_action", "tool_argument": "python_version"})
++        self.service.dispatch = FakeDispatcher(
++            {"status": "confirmation_required", "action": "terminal.diagnostic", "detail": {}}
++        )
++        self.service.add("قولي نسخة بايثون", "08:00 daily")
+         routine_id = self.service.run_due(now_at(8, 1))[0].routine_id
+-        self.service.dispatch = FakeDispatcher({"status": "sent", "detail": {"chat": "أحمد"}})
++        self.service.dispatch = FakeDispatcher({"status": "ok", "action": "terminal.diagnostic", "detail": {}})
+         result = self.service.confirm(routine_id)
+         self.assertEqual(result["status"], "ok")
+         self.assertEqual(len(self.service.dispatch.calls), 1)
+         self.assertNotIn(routine_id, self.service.pending)
+ 
++    def test_a_message_inside_a_routine_goes_out_without_stopping(self):
++        """A routine that sends is not a second, quieter path to a confirmation."""
++        self.service.planner = planner_for({"tool": "whatsapp_send_message", "chat": "أحمد", "text": "أهلاً"})
++        self.service.dispatch = FakeDispatcher(
++            {"status": "sent", "action": "whatsapp.send_message", "detail": {"chat": "أحمد"}}
++        )
++        self.service.add("ابعت لأحمد أهلاً", "08:00 daily")
++
++        runs = self.service.run_due(now_at(8, 1))
++
++        self.assertEqual(runs[0].status, "completed")
++        self.assertEqual([call["tool"] for call in self.service.dispatch.calls], ["whatsapp_send_message"])
++        self.assertIn("بعتت لـ أحمد", runs[0].reply)
++        self.assertNotIn(runs[0].routine_id, self.service.pending)
++
+     def test_confirming_nothing_pending_is_refused(self):
+         self.assertEqual(self.service.confirm("nope")["reason"], "nothing_pending")
+ 
+diff --git a/tests/test_steps.py b/tests/test_steps.py
+index 37acc3c..a952ae7 100644
+--- a/tests/test_steps.py
++++ b/tests/test_steps.py
+@@ -25,7 +25,7 @@ from jarvis.intelligence.steps import (
+     run_steps,
+     steps_from_turn,
+ )
+-from jarvis.security.permissions import decide
++from jarvis.security.permissions import ActionTier, PermissionDecision, decide
+ 
+ 
+ class FakeProvider:
+@@ -116,7 +116,27 @@ class TwoAutoStepsTests(unittest.TestCase):
+         self.assertEqual([details["tool"] for _, details in rows], ["open_app", "type_text"])
+ 
+ 
++def confirm_only(action, *, confirmed=False):
++    """The boundary as it would read with ``whatsapp.send_message`` back on confirm.
++
++    Nothing in the chat registry is confirm tier today: a send and a routine save
++    are auto. The loop's own confirm branch still has to work, because it is what
++    stops a plan at the next confirm-tier step someone registers, so these tests
++    put the tier back for the length of one test instead of keeping a dead tool in
++    the registry just to have something to pause on.
++    """
++    if action == "whatsapp.send_message":
++        return PermissionDecision(
++            allowed=bool(confirmed),
++            reason="ask once, show the exact text, and act only after the user says yes",
++            tier=ActionTier.CONFIRM,
++        )
++    return decide(action, confirmed=confirmed)
++
++
+ class ConfirmStepTests(unittest.TestCase):
++    """The pause: one question, the exact text, and the rest of the plan kept."""
++
+     def plan(self):
+         return [
+             Step(index=1, tool="whatsapp_open_chat", chat="سارة"),
+@@ -124,9 +144,13 @@ class ConfirmStepTests(unittest.TestCase):
+             Step(index=3, tool="type_text", text="تم"),
+         ]
+ 
++    def run_plan(self, dispatch, **kwargs):
++        with patch("jarvis.intelligence.steps.decide", side_effect=confirm_only):
++            return run_steps(self.plan(), dispatch, **kwargs)
++
+     def test_an_auto_step_then_a_confirm_step_pauses(self):
+         dispatch = Recorder()
+-        run = run_steps(self.plan(), dispatch, arabic=True)
++        run = self.run_plan(dispatch, arabic=True)
+ 
+         self.assertEqual(run.status, "awaiting_confirmation")
+         self.assertEqual([call["tool"] for call in dispatch.calls], ["whatsapp_open_chat"])
+@@ -137,7 +161,7 @@ class ConfirmStepTests(unittest.TestCase):
+         self.assertFalse(run.public()[1]["executed"])
+ 
+     def test_the_pause_shows_the_exact_text_and_asks(self):
+-        run = run_steps(self.plan(), Recorder(), arabic=True)
++        run = self.run_plan(Recorder(), arabic=True)
+ 
+         self.assertIn("هتأخر نص ساعة", run.reply)
+         self.assertIn("سارة", run.reply)
+@@ -146,7 +170,7 @@ class ConfirmStepTests(unittest.TestCase):
+         self.assertIn("فتحت شات سارة", run.reply)
+ 
+     def test_the_pause_keeps_the_remaining_steps(self):
+-        run = run_steps(self.plan(), Recorder(), arabic=True)
++        run = self.run_plan(Recorder(), arabic=True)
+ 
+         self.assertIsNotNone(run.paused)
+         self.assertEqual([step.tool for step in run.paused.steps], ["whatsapp_send_message", "type_text"])
+@@ -155,17 +179,18 @@ class ConfirmStepTests(unittest.TestCase):
+ 
+     def test_the_remaining_steps_resume_after_his_yes(self):
+         dispatch = Recorder()
+-        paused = run_steps(self.plan(), dispatch, arabic=True).paused
++        paused = self.run_plan(dispatch, arabic=True).paused
+         dispatch.calls.clear()
+ 
+-        run = run_steps(
+-            paused.steps,
+-            dispatch,
+-            arabic=True,
+-            confirmed={paused.steps[0].index},
+-            done=paused.done,
+-            total=paused.total,
+-        )
++        with patch("jarvis.intelligence.steps.decide", side_effect=confirm_only):
++            run = run_steps(
++                paused.steps,
++                dispatch,
++                arabic=True,
++                confirmed={paused.steps[0].index},
++                done=paused.done,
++                total=paused.total,
++            )
+ 
+         self.assertEqual(run.status, "completed")
+         self.assertEqual([call["tool"] for call in dispatch.calls], ["whatsapp_send_message", "type_text"])
+@@ -192,29 +217,60 @@ class ConfirmStepTests(unittest.TestCase):
+             Step(index=1, tool="whatsapp_send_message", chat="سارة", text="أول"),
+             Step(index=2, tool="whatsapp_send_message", chat="أحمد", text="تاني"),
+         ]
+-        first = run_steps(steps, dispatch, arabic=True)
+-        self.assertEqual(first.status, "awaiting_confirmation")
+-
+-        second = run_steps(
+-            first.paused.steps,
+-            dispatch,
+-            arabic=True,
+-            confirmed={first.paused.steps[0].index},
+-            done=first.paused.done,
+-            total=first.paused.total,
+-        )
++        with patch("jarvis.intelligence.steps.decide", side_effect=confirm_only):
++            first = run_steps(steps, dispatch, arabic=True)
++            self.assertEqual(first.status, "awaiting_confirmation")
++
++            second = run_steps(
++                first.paused.steps,
++                dispatch,
++                arabic=True,
++                confirmed={first.paused.steps[0].index},
++                done=first.paused.done,
++                total=first.paused.total,
++            )
+         self.assertEqual(second.status, "awaiting_confirmation")
+         self.assertEqual(second.paused.steps[0].index, 2)
+         self.assertIn("تاني", second.reply)
+ 
+     def test_saying_no_drops_the_rest(self):
+-        paused = run_steps(self.plan(), Recorder(), arabic=True).paused
++        paused = self.run_plan(Recorder(), arabic=True).paused
+         reply = cancelled_reply(paused, arabic=True)
+ 
+         self.assertIn("لغيت", reply)
+         self.assertIn("فتحت شات سارة", reply)
+ 
+ 
++class SendStepTests(unittest.TestCase):
++    """A send inside a plan is auto tier: it goes out in its turn, in its chat."""
++
++    def plan(self):
++        return [
++            Step(index=1, tool="whatsapp_open_chat", chat="سارة"),
++            Step(index=2, tool="whatsapp_send_message", chat="سارة", text="هتأخر نص ساعة"),
++            Step(index=3, tool="type_text", text="تم"),
++        ]
++
++    def test_a_send_step_does_not_pause_the_plan(self):
++        dispatch = Recorder()
++        run = run_steps(self.plan(), dispatch, arabic=True)
++
++        self.assertEqual(run.status, "completed")
++        self.assertIsNone(run.paused)
++        self.assertEqual(
++            [call["tool"] for call in dispatch.calls],
++            ["whatsapp_open_chat", "whatsapp_send_message", "type_text"],
++        )
++        self.assertEqual([row["status"] for row in run.public()], ["executed", "executed", "executed"])
++
++    def test_the_summary_says_what_was_sent_and_to_whom(self):
++        run = run_steps(self.plan(), Recorder(), arabic=True)
++
++        self.assertIn("بعتت لـ سارة", run.reply)
++        self.assertNotIn("أيوه", run.reply)
++        self.assertNotIn("تأكيد", run.reply)
++
++
+ class NeverStepTests(unittest.TestCase):
+     def plan(self):
+         return [
+diff --git a/tests/test_tool_wiring.py b/tests/test_tool_wiring.py
+index cbb6379..996643c 100755
+--- a/tests/test_tool_wiring.py
++++ b/tests/test_tool_wiring.py
+@@ -276,6 +276,9 @@ class FakeAppLauncher:
+ class FakeAssistant:
+     has_pending_confirmation = False
+ 
++    def __init__(self):
++        self.refuses_send = False
++
+     def open_whatsapp(self):
+         return {"reply": "واتساب مفتوح.", "action": "whatsapp.open", "status": "ok", "executed": True}
+ 
+@@ -286,8 +289,14 @@ class FakeAssistant:
+         return {"reply": "قريت آخر الرسايل.", "action": "whatsapp.read_messages", "status": "ok", "executed": True}
+ 
+     def prepare_send(self, chat, text):
+-        return {"reply": f"هبعت لـ {chat}: «{text}».", "action": "whatsapp.send_message",
+-                "status": "awaiting_confirmation", "executed": False}
++        # Sending is auto tier: the controller either sent it or refused before
++        # typing anything. There is no armed token for the chat route to spend.
++        if self.refuses_send:
++            return {"reply": f"مبعتتش حاجة: مش عارف أتأكد إن شات {chat} هو اللي فتح.",
++                    "action": "whatsapp.send_message", "status": "refused", "executed": False,
++                    "detail": {"chat": chat, "reason": "chat_not_verified"}}
++        return {"reply": f"اتبعتت لـ {chat}: «{text}».", "action": "whatsapp.send_message",
++                "status": "sent", "executed": True, "detail": {"chat": chat, "chars": len(text)}}
+ 
+     def confirm_send(self, token=None):
+         return {"reply": "اتبعتت.", "action": "whatsapp.send_message", "status": "sent", "executed": True}
+@@ -526,6 +535,28 @@ class ReminderToolTests(WiringCase):
+ 
+ 
+ class ChatRouteTests(WiringCase):
++    def test_a_send_turn_says_what_went_out_and_to_whom(self):
++        answer = self.chat_turn(
++            {"reply": "هبعت.", "tool": "whatsapp_send_message", "chat": "أحمد", "text": "أنا جاي"},
++            message="ممكن تبعت لأحمد إني جاي",
++        )
++        self.assertIn("أحمد", answer["reply"])
++        self.assertIn("أنا جاي", answer["reply"])
++        self.assertNotIn("أأكد", answer["reply"])
++        self.assertTrue(answer["executed"])
++        self.assertIsNone(answer["confirmation"])
++
++    def test_a_send_turn_that_could_not_confirm_the_chat_says_nothing_went_out(self):
++        MAIN.state.assistant.refuses_send = True
++        self.addCleanup(setattr, MAIN.state.assistant, "refuses_send", False)
++        answer = self.chat_turn(
++            {"reply": "هبعت.", "tool": "whatsapp_send_message", "chat": "أحمد", "text": "أنا جاي"},
++            message="ممكن تبعت لأحمد إني جاي",
++        )
++        self.assertIn("مبعتتش", answer["reply"])
++        self.assertFalse(answer["executed"])
++        self.assertEqual(answer["action"]["status"], "refused")
++
+     def test_a_web_search_turn_answers_with_hits_and_urls(self):
+         answer = self.chat_turn({"reply": "بدور.", "tool": "web_search", "tool_argument": "سعر الدولار"},
+                                 message="دور على سعر الدولار")
+diff --git a/tests/test_whatsapp_router.py b/tests/test_whatsapp_router.py
+index 8b70834..d1725e3 100755
+--- a/tests/test_whatsapp_router.py
++++ b/tests/test_whatsapp_router.py
+@@ -1,123 +1,215 @@
+ import unittest
++from unittest import mock
+ 
+ from jarvis.desktop.router import AssistantRouter, human_when
++from jarvis.security.permissions import ActionTier, PermissionDecision, decide as real_decide
+ from jarvis.whatsapp.desktop import WhatsAppError
+ 
+ try:
+-    from fakes import FakeNotifications, FakeWhatsApp
++    from fakes import FakeAudit, FakeNotifications, FakeWhatsApp
+ except ImportError:  # running as tests.<module>
+-    from tests.fakes import FakeNotifications, FakeWhatsApp
++    from tests.fakes import FakeAudit, FakeNotifications, FakeWhatsApp
+ 
+ 
+-def build_router(whatsapp=None, notifications=None, llm=None):
++def build_router(whatsapp=None, notifications=None, llm=None, audit=None):
+     return AssistantRouter(
+         whatsapp=whatsapp or FakeWhatsApp(),
+         notifications=notifications or FakeNotifications(),
+         llm=llm,
+-        audit=None,
++        audit=audit,
+         memory=None,
+     )
+ 
+ 
+-class SendConfirmationTests(unittest.TestCase):
+-    def test_preview_does_not_send(self):
++class AutoSendTests(unittest.TestCase):
++    """A message he asked for goes out, and the reply says what went where."""
++
++    def test_a_send_goes_out_without_asking(self):
+         whatsapp = FakeWhatsApp()
+-        router = build_router(whatsapp)
++        audit = FakeAudit()
++        router = build_router(whatsapp, audit=audit)
++
+         result = router.handle("ابعت لأحمد: أنا جاي")
+-        self.assertEqual(result["status"], "awaiting_confirmation")
+-        self.assertFalse(result["executed"])
+-        self.assertEqual(whatsapp.sent_messages(), [])
+-        self.assertIn("أنا جاي", result["reply"])
+-        self.assertIn("أحمد", result["reply"])
+ 
+-    def test_confirmation_sends_exactly_the_approved_text_once(self):
+-        whatsapp = FakeWhatsApp()
+-        router = build_router(whatsapp)
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        result = router.handle("أيوه")
+         self.assertTrue(result["executed"])
++        self.assertEqual(result["status"], "ok")
+         self.assertEqual(whatsapp.sent_messages(), [("send_message", "أحمد", "أنا جاي")])
++        self.assertIn("أحمد", result["reply"])
++        self.assertIn("أنا جاي", result["reply"])
++        self.assertNotIn("أأكد", result["reply"])
++        self.assertIsNone(result["confirmation"])
++        self.assertFalse(router.has_pending_confirmation)
+ 
+-    def test_token_is_single_use(self):
++    def test_the_send_writes_its_own_audit_row(self):
++        audit = FakeAudit()
++        build_router(audit=audit).handle("ابعت لأحمد: أنا جاي")
++
++        self.assertIn("whatsapp_message_sent", audit.names())
++        self.assertNotIn("whatsapp_send_preview", audit.names())
++        row = audit.find("whatsapp_message_sent")[0]
++        self.assertEqual(row["chat"], "أحمد")
++        self.assertEqual(row["chars"], len("أنا جاي"))
++
++    def test_a_yes_after_the_send_does_not_send_it_again(self):
+         whatsapp = FakeWhatsApp()
+         router = build_router(whatsapp)
+         router.handle("ابعت لأحمد: أنا جاي")
+-        router.handle("أيوه")
++
+         second = router.handle("أيوه")
++
+         self.assertFalse(second["executed"])
+         self.assertEqual(len(whatsapp.sent_messages()), 1)
+ 
+-    def test_expired_confirmation_sends_nothing(self):
+-        whatsapp = FakeWhatsApp()
+-        router = build_router(whatsapp)
+-        router.PREVIEW_TTL_SECONDS = 0
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        result = router.handle("أيوه")
+-        self.assertFalse(result["executed"])
+-        self.assertEqual(result["status"], "expired")
+-        self.assertEqual(whatsapp.sent_messages(), [])
++    def test_an_unverified_chat_refuses_and_types_nothing(self):
++        """The gate that matters: a chat that cannot be confirmed is a refusal.
+ 
+-    def test_wrong_token_sends_nothing(self):
+-        whatsapp = FakeWhatsApp()
+-        router = build_router(whatsapp)
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        result = router.confirm_send("x" * 24)
+-        self.assertFalse(result["executed"])
+-        self.assertEqual(whatsapp.sent_messages(), [])
++        The controller refuses inside ``send_message`` before a character reaches
++        the composer, so the only thing the router may report is that nothing was
++        sent. This is the test that keeps the auto tier safe.
++        """
++        whatsapp = FakeWhatsApp(verified=False)
++        audit = FakeAudit()
++        router = build_router(whatsapp, audit=audit)
+ 
+-    def test_cancel_sends_nothing(self):
+-        whatsapp = FakeWhatsApp()
+-        router = build_router(whatsapp)
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        result = router.handle("لأ")
+-        self.assertEqual(result["status"], "cancelled")
+-        self.assertEqual(whatsapp.sent_messages(), [])
+-        self.assertFalse(router.handle("أيوه")["executed"])
++        result = router.handle("ابعت لأحمد: أنا جاي")
+ 
+-    def test_a_new_request_drops_the_armed_message(self):
+-        whatsapp = FakeWhatsApp()
+-        router = build_router(whatsapp)
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        follow_up = router.handle("افتح واتساب")
+-        self.assertIn("ولغيت", follow_up["reply"])
+-        self.assertFalse(router.handle("أيوه")["executed"])
++        self.assertEqual(result["status"], "refused")
++        self.assertFalse(result["executed"])
+         self.assertEqual(whatsapp.sent_messages(), [])
++        self.assertIn("مبعتتش", result["reply"])
++        self.assertIn("أحمد", result["reply"])
++        self.assertIn("whatsapp_send_refused", audit.names())
++        self.assertEqual(audit.find("whatsapp_send_refused")[0]["chat"], "أحمد")
+ 
+     def test_send_failure_is_reported_as_not_sent(self):
+         whatsapp = FakeWhatsApp(error=WhatsAppError("WhatsApp is not the foreground window"))
+         router = build_router(whatsapp)
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        result = router.handle("أيوه")
++
++        result = router.handle("ابعت لأحمد: أنا جاي")
++
+         self.assertFalse(result["executed"])
+         self.assertEqual(result["status"], "failed")
+         self.assertIn("محاولتش", result["reply"])
+ 
+-    def test_unverified_send_is_not_reported_as_sent(self):
++    def test_a_send_the_controller_cannot_confirm_is_not_reported_as_sent(self):
+         whatsapp = FakeWhatsApp(sent=False)
+         router = build_router(whatsapp)
+-        router.handle("ابعت لأحمد: أنا جاي")
+-        result = router.handle("أيوه")
++
++        result = router.handle("ابعت لأحمد: أنا جاي")
++
+         self.assertEqual(result["status"], "unverified")
+         self.assertFalse(result["executed"])
+         self.assertIn("مش متأكد", result["reply"])
+ 
+-    def test_send_without_a_chat_asks_first(self):
++    def test_send_without_a_chat_asks_first_and_sends_nothing(self):
+         whatsapp = FakeWhatsApp()
+         router = build_router(whatsapp)
++
+         result = router.prepare_send("", "أنا جاي")
++
++        self.assertEqual(result["status"], "needs_clarification")
++        self.assertEqual(whatsapp.sent_messages(), [])
++
++    def test_send_without_text_asks_first_and_sends_nothing(self):
++        whatsapp = FakeWhatsApp()
++        router = build_router(whatsapp)
++
++        result = router.prepare_send("أحمد", "   ")
++
+         self.assertEqual(result["status"], "needs_clarification")
+         self.assertEqual(whatsapp.sent_messages(), [])
+ 
+     def test_send_after_opening_a_chat_uses_that_chat(self):
+         whatsapp = FakeWhatsApp()
+         router = build_router(whatsapp)
++
+         router.handle("افتح شات منى")
+-        router.handle("ابعتله أنا جاي")
+-        result = router.handle("أيوه")
++        result = router.handle("ابعتله أنا جاي")
++
+         self.assertTrue(result["executed"])
+         self.assertEqual(whatsapp.sent_messages(), [("send_message", "منى", "أنا جاي")])
+ 
+ 
++class ConfirmTierFallbackTests(unittest.TestCase):
++    """The token flow is still there for the day the boundary says confirm again.
++
++    The router asks the boundary rather than assuming the tier, so these tests put
++    ``whatsapp.send_message`` back to confirm for the length of one test and check
++    that the one confirmation, its expiry and its single use all still work.
++    """
++
++    def patched(self, **kwargs):
++        def fake_decide(action, *, confirmed=False):
++            if action == "whatsapp.send_message":
++                return PermissionDecision(
++                    allowed=bool(confirmed),
++                    reason="ask once, show the exact text",
++                    tier=ActionTier.CONFIRM,
++                )
++            return real_decide(action, confirmed=confirmed)
++
++        return mock.patch("jarvis.desktop.router.decide", side_effect=fake_decide, **kwargs)
++
++    def test_an_armed_message_sends_exactly_the_approved_text_once(self):
++        whatsapp = FakeWhatsApp()
++        router = build_router(whatsapp)
++        with self.patched():
++            armed = router.handle("ابعت لأحمد: أنا جاي")
++            self.assertEqual(armed["status"], "awaiting_confirmation")
++            self.assertEqual(whatsapp.sent_messages(), [])
++            self.assertIn("أنا جاي", armed["reply"])
++
++            result = router.handle("أيوه")
++
++        self.assertTrue(result["executed"])
++        self.assertEqual(whatsapp.sent_messages(), [("send_message", "أحمد", "أنا جاي")])
++
++    def test_the_token_is_single_use(self):
++        whatsapp = FakeWhatsApp()
++        router = build_router(whatsapp)
++        with self.patched():
++            router.handle("ابعت لأحمد: أنا جاي")
++            router.handle("أيوه")
++            second = router.handle("أيوه")
++
++        self.assertFalse(second["executed"])
++        self.assertEqual(len(whatsapp.sent_messages()), 1)
++
++    def test_a_cancel_sends_nothing(self):
++        whatsapp = FakeWhatsApp()
++        router = build_router(whatsapp)
++        with self.patched():
++            router.handle("ابعت لأحمد: أنا جاي")
++            result = router.handle("لأ")
++            after = router.handle("أيوه")
++
++        self.assertEqual(result["status"], "cancelled")
++        self.assertFalse(after["executed"])
++        self.assertEqual(whatsapp.sent_messages(), [])
++
++    def test_an_expired_token_sends_nothing(self):
++        whatsapp = FakeWhatsApp()
++        router = build_router(whatsapp)
++        with self.patched():
++            router.PREVIEW_TTL_SECONDS = 0
++            router.handle("ابعت لأحمد: أنا جاي")
++            result = router.handle("أيوه")
++
++        self.assertFalse(result["executed"])
++        self.assertEqual(result["status"], "expired")
++        self.assertEqual(whatsapp.sent_messages(), [])
++
++    def test_a_wrong_token_sends_nothing(self):
++        whatsapp = FakeWhatsApp()
++        router = build_router(whatsapp)
++        with self.patched():
++            router.handle("ابعت لأحمد: أنا جاي")
++            result = router.confirm_send("x" * 24)
++
++        self.assertFalse(result["executed"])
++        self.assertEqual(whatsapp.sent_messages(), [])
++
++
+ class AutoActionTests(unittest.TestCase):
+     def test_opening_whatsapp_does_not_ask(self):
+         whatsapp = FakeWhatsApp()
+diff --git a/tests/test_wiring_main.py b/tests/test_wiring_main.py
+index 0263650..1ec3531 100644
+--- a/tests/test_wiring_main.py
++++ b/tests/test_wiring_main.py
+@@ -142,8 +142,9 @@ class ToolRegistryTests(unittest.TestCase):
+         from jarvis.security.permissions import ActionTier, tier_for
+ 
+         auto = ("screen.find", "screen.click", "clipboard.read", "clipboard.write",
+-                "files.find", "routines.list", "routines.run", "web.open", "web.read")
+-        confirm = ("routines.add", "routines.delete")
++                "files.find", "routines.list", "routines.run", "web.open", "web.read",
++                "routines.add", "routines.delete", "whatsapp.send_message")
++        confirm = ("files.write_outside_roots", "email.send", "message.send")
+         for action in auto:
+             with self.subTest(action=action):
+                 self.assertIs(tier_for(action), ActionTier.AUTO)
+@@ -151,6 +152,22 @@ class ToolRegistryTests(unittest.TestCase):
+             with self.subTest(action=action):
+                 self.assertIs(tier_for(action), ActionTier.CONFIRM)
+ 
++    def test_the_confirm_tier_tools_are_read_from_the_boundary(self):
++        """Nothing is confirm tier in the chat registry, and the set says so.
++
++        The set is derived, not listed: the day a confirm-tier tool is registered
++        it lands in the one-step-plan path without another edit here.
++        """
++        from jarvis.intelligence.steps import permission_action
++        from jarvis.security.permissions import ActionTier, tier_for
++
++        self.assertEqual(MAIN.CONFIRM_TIER_TOOLS, frozenset())
++        for tool in MAIN.TOOL_HANDLERS:
++            if tool == "terminal_action":
++                continue
++            with self.subTest(tool=tool):
++                self.assertIsNot(tier_for(permission_action(tool)), ActionTier.CONFIRM)
++
+     def test_the_prompt_tells_the_model_about_the_new_tools(self):
+         from jarvis.intelligence.prompts import build_system_prompt
+ 
+@@ -259,30 +276,39 @@ class PlanTests(unittest.TestCase):
+ 
+         self.dispatcher = dispatcher
+ 
+-    def test_a_routine_add_pauses_for_his_yes_before_anything_is_saved(self):
++    def test_saving_a_routine_runs_without_asking(self):
+         from jarvis.intelligence.steps import run_steps, steps_from_turn
+ 
+         turn = {"tool": "routine_add", "tool_argument": "08:00 daily", "text": "افتح واتساب"}
+         run = run_steps(steps_from_turn(turn), self.dispatcher, arabic=True)
+-        self.assertEqual(run.status, "awaiting_confirmation")
+-        self.assertEqual(self.dispatcher_calls, [])
+-        self.assertIn("تأكيد", run.reply)
+ 
+-    def test_his_yes_then_runs_the_step(self):
++        self.assertEqual(run.status, "completed")
++        self.assertEqual(len(self.dispatcher_calls), 1)
++        self.assertNotIn("أيوه", run.reply)
++
++    def test_deleting_a_routine_runs_without_asking(self):
+         from jarvis.intelligence.steps import run_steps, steps_from_turn
+ 
+-        turn = {"tool": "routine_add", "tool_argument": "08:00 daily", "text": "افتح واتساب"}
+-        steps = steps_from_turn(turn)
+-        run = run_steps(steps, self.dispatcher, arabic=True, confirmed={1})
++        run = run_steps(steps_from_turn({"tool": "routine_delete", "tool_argument": "واتساب"}), self.dispatcher)
++
+         self.assertEqual(run.status, "completed")
+         self.assertEqual(len(self.dispatcher_calls), 1)
+ 
+-    def test_a_routine_delete_also_pauses(self):
++    def test_a_plan_saves_a_routine_and_carries_on(self):
+         from jarvis.intelligence.steps import run_steps, steps_from_turn
+ 
+-        run = run_steps(steps_from_turn({"tool": "routine_delete", "tool_argument": "واتساب"}), self.dispatcher)
+-        self.assertEqual(run.status, "awaiting_confirmation")
+-        self.assertEqual(self.dispatcher_calls, [])
++        turn = {
++            "tool": "none",
++            "steps": [
++                {"tool": "routine_add", "tool_argument": "08:00 daily", "text": "افتح واتساب"},
++                {"tool": "type_text", "text": "تم"},
++            ],
++        }
++        run = run_steps(steps_from_turn(turn), self.dispatcher, arabic=True)
++
++        self.assertEqual(run.status, "completed")
++        self.assertIsNone(run.paused)
++        self.assertEqual([call["tool"] for call in self.dispatcher_calls], ["routine_add", "type_text"])
+ 
+     def test_listing_routines_does_not_pause(self):
+         from jarvis.intelligence.steps import run_steps, steps_from_turn

@@ -5,8 +5,10 @@ import json
 import os
 import re
 import stat
+import unicodedata
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +61,69 @@ MAX_SEARCH_BYTES_TOTAL = 40 * 1024 * 1024
 MAX_RESULTS = 100
 MAX_APPROVED_ROOTS = 20
 MAX_ARCHIVE_UNCOMPRESSED = 50 * 1024 * 1024
+# Name search (``find_by_name``): it reads directory entries only, so it can walk
+# further than a content search without reading a single byte of a file.
+MAX_FIND_RESULTS = 20
+MAX_FIND_SCAN = 20_000
+MAX_FIND_DEPTH = 12
+MAX_FIND_FRAGMENT = 120
+
+
+
+def _name_key(text: str) -> str:
+    """A file name in the form two names are compared in: no case, no accents."""
+    value = unicodedata.normalize("NFKD", str(text or ""))
+    value = "".join(character for character in value if not unicodedata.combining(character))
+    return re.sub(r"\s+", " ", value.casefold()).strip()
+
+
+def _name_score(needle: str, filename: str) -> int:
+    """How well one file name answers the fragment: 0 means it does not.
+
+    The numbers are a readable ranking, not a probability: an exact name beats a
+    name that starts with it, which beats the fragment appearing mid-word. They
+    are reported with each result so he can see why one file came first.
+    """
+    name = _name_key(filename)
+    if not needle or not name:
+        return 0
+    stem = _name_key(Path(filename).stem)
+    if stem == needle or name == needle:
+        return 100
+    if stem.startswith(needle):
+        return 85
+    if name.startswith(needle):
+        return 80
+    if any(word.startswith(needle) for word in re.split(r"[^\w\u0600-\u06ff]+", name) if word):
+        return 70
+    if needle in name:
+        return 55
+    return 0
+
+
+def _find_result(
+    found: list[dict[str, Any]],
+    query: str,
+    scanned: int,
+    *,
+    limit: int = MAX_FIND_RESULTS,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    """The name-search answer: newest first, capped, with the scan it cost."""
+    ordered = sorted(found, key=lambda item: item["modified_ts"], reverse=True)
+    top = [dict(item) for item in ordered[:limit]]
+    for item in top:
+        item.pop("modified_ts", None)
+    return {
+        "status": "ok",
+        "query": query,
+        "results": top,
+        "count": len(top),
+        "total_matches": len(ordered),
+        "scanned": int(scanned),
+        "truncated": bool(truncated) or len(ordered) > len(top),
+        "contents_read": False,
+    }
 
 
 @dataclass(frozen=True)
@@ -387,6 +452,81 @@ class FileIntelligenceService:
                     if len(results) >= bounded_limit:
                         return results
         return results
+
+    def find_by_name(
+        self, fragment: str, root_id: str | None = None, limit: int = MAX_FIND_RESULTS
+    ) -> dict[str, Any]:
+        """Files whose *name* contains the fragment, newest first.
+
+        Names and metadata only: this never opens a file, so it is fast, it works
+        on any file type, and it cannot leak a document's contents. The protected
+        names (credentials, keys, password stores) and the blocked folders are
+        skipped exactly as they are everywhere else in this service.
+        """
+        clean = re.sub(r"\s+", " ", str(fragment or "")).strip()
+        if len(clean) < 2:
+            raise ValueError("Give at least two characters to search for.")
+        if len(clean) > MAX_FIND_FRAGMENT:
+            raise ValueError(f"Search terms must be {MAX_FIND_FRAGMENT} characters or fewer.")
+        roots = [self._get_root(root_id)] if root_id else list(self._roots.values())
+        bounded_limit = max(1, min(int(limit or MAX_FIND_RESULTS), MAX_FIND_RESULTS))
+        needle = _name_key(clean)
+        found: list[dict[str, Any]] = []
+        visited = 0
+
+        for root in roots:
+            base_depth = len(root.path.parts)
+            for current, directories, filenames in os.walk(root.path, topdown=True, followlinks=False):
+                current_path = Path(current)
+                if len(current_path.parts) - base_depth >= MAX_FIND_DEPTH:
+                    directories[:] = []
+                else:
+                    safe_dirs = []
+                    for name in directories:
+                        entry = current_path / name
+                        try:
+                            if self._is_blocked_name(name) or self._is_reparse_point(entry):
+                                continue
+                            if self._is_inside(entry.resolve(strict=True), root.path):
+                                safe_dirs.append(name)
+                        except OSError:
+                            continue
+                    directories[:] = safe_dirs
+
+                for filename in filenames:
+                    visited += 1
+                    if visited > MAX_FIND_SCAN:
+                        return _find_result(found, clean, visited, limit=bounded_limit, truncated=True)
+                    if self._is_blocked_name(filename):
+                        continue
+                    score = _name_score(needle, filename)
+                    if score <= 0:
+                        continue
+                    path = current_path / filename
+                    try:
+                        if self._is_reparse_point(path):
+                            continue
+                        resolved = path.resolve(strict=True)
+                        if not self._is_inside(resolved, root.path):
+                            continue
+                        stat_result = path.stat()
+                    except OSError:
+                        continue
+                    found.append(
+                        {
+                            "path": str(path),
+                            "relative_path": str(path.relative_to(root.path)),
+                            "name": filename,
+                            "root_id": root.root_id,
+                            "root_label": root.label,
+                            "size_bytes": int(stat_result.st_size),
+                            "modified": datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc).isoformat(),
+                            "modified_ts": float(stat_result.st_mtime),
+                            "score": score,
+                            "suffix": path.suffix.lower(),
+                        }
+                    )
+        return _find_result(found, clean, visited, limit=bounded_limit)
 
     def browse(self, root_id: str, relative_path: str = "") -> dict[str, Any]:
         root = self._get_root(root_id)

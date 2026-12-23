@@ -1,0 +1,236 @@
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 2bc9b52..b87a19d 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -170,17 +170,11 @@ export default function App() {
+   const [voiceEnabled, setVoiceEnabled] = useState(() => window.localStorage.getItem('jarvis.voiceEnabled') === 'true');
+   const [voiceBusy, setVoiceBusy] = useState(false);
+   const [voiceError, setVoiceError] = useState('');
+-  // Wall clock for the header readout. Display only, nothing depends on it.
+-  const [clock, setClock] = useState(() => new Date());
+   const audioRef = useRef<HTMLAudioElement | null>(null);
+   const audioUrlRef = useRef<string | null>(null);
+   const voiceRequestRef = useRef<AbortController | null>(null);
+   const voiceEnabledRef = useRef(voiceEnabled);
+ 
+-  useEffect(() => {
+-    const tick = window.setInterval(() => setClock(new Date()), 1000);
+-    return () => window.clearInterval(tick);
+-  }, []);
+ 
+   useEffect(() => {
+     let active = true;
+@@ -920,57 +914,6 @@ export default function App() {
+   return <div className="hud">
+     <HudBackdrop />
+ 
+-    <header className="top">
+-      <div className="top-brand">
+-        <span className="brand-glyph" aria-hidden="true">
+-          <svg viewBox="0 0 40 40" focusable="false">
+-            <circle cx="20" cy="20" r="18" fill="none" stroke="#6fe3ff" strokeOpacity="0.35" strokeWidth="1" />
+-            <circle cx="20" cy="20" r="13" fill="none" stroke="#6fe3ff" strokeOpacity="0.6" strokeWidth="1" strokeDasharray="3 4" />
+-            <path d="M20 8 L29 20 L20 32 L11 20 Z" fill="none" stroke="#bff4ff" strokeOpacity="0.85" strokeWidth="1.2" />
+-            <circle cx="20" cy="20" r="2.2" fill="#bff4ff" />
+-          </svg>
+-        </span>
+-        <div className="brand-text">
+-          <b>JARVIS</b>
+-          <small>LOCAL COMMAND SYSTEM</small>
+-        </div>
+-      </div>
+-
+-      <div className="top-readouts">
+-        <div className="readout">
+-          <span>CORE</span>
+-          <strong className={coreOnline ? 'ok' : 'bad'}>{coreOnline ? 'ONLINE' : 'OFFLINE'}</strong>
+-        </div>
+-        <div className="readout">
+-          <span>MODEL</span>
+-          <strong title={aiStatus?.model ?? undefined}>{aiStatus ? (aiStatus.connected ? (aiStatus.model_available ? aiStatus.model : 'MISSING') : 'OFFLINE') : '—'}</strong>
+-        </div>
+-        <div className="readout">
+-          <span>VISION</span>
+-          <strong>{visionStatus?.model_available ? 'READY' : visionStatus?.connected ? 'NOT INSTALLED' : '—'}</strong>
+-        </div>
+-        <div className="readout">
+-          <span>LINK</span>
+-          <strong>{conversationId.slice(0, 8).toUpperCase()}</strong>
+-        </div>
+-        <div className="readout">
+-          <span>LOCAL TIME</span>
+-          <strong>{clock.toLocaleTimeString('en-GB', { hour12: false })}</strong>
+-        </div>
+-      </div>
+-
+-      <div className="top-actions">
+-        <label className="voice-toggle">
+-          <input type="checkbox" checked={voiceEnabled} onChange={event => toggleVoice(event.target.checked)}/>
+-          <span>{voiceEnabled ? 'Auto voice on' : 'Enable voice'}</span>
+-        </label>
+-        {voiceBusy && <button type="button" className="btn ghost small" onClick={stopSpeech}>Stop voice</button>}
+-        <div className={`status-pill ${coreOnline ? 'ok' : 'bad'}`}>
+-          <span className="pulse-dot" aria-hidden="true" />
+-          {coreOnline ? 'CORE ONLINE' : 'API OFFLINE'}
+-        </div>
+-      </div>
+-    </header>
+ 
+     <main className="stage">
+       <div className="stage-head">
+@@ -1025,6 +968,11 @@ export default function App() {
+         <div className="composer-buttons">
+           <button type="submit" className="btn" disabled={busy || planning || !input.trim()}>Send</button>
+           <button type="button" className="btn secondary" onClick={createPlan} disabled={busy || planning || !input.trim()}>{planning ? 'Planning…' : 'Plan task'}</button>
++          <label className="voice-toggle">
++            <input type="checkbox" checked={voiceEnabled} onChange={event => toggleVoice(event.target.checked)}/>
++            <span>{voiceEnabled ? 'Auto voice on' : 'Enable voice'}</span>
++          </label>
++          {voiceBusy && <button type="button" className="btn ghost small" onClick={stopSpeech}>Stop voice</button>}
+         </div>
+       </form>
+       <p className="fine">Spoken replies use Microsoft Edge TTS when Auto voice is on. Planning proposes steps only; it does not execute them.</p>
+@@ -1417,7 +1365,7 @@ export default function App() {
+       <Panel
+         eyebrow="SYSTEM" title="Modules" index={5}
+         collapsible open={!!openDrawers.modules} onToggle={() => toggleDrawer('modules')}
+-        summary={`${MODULES.length} modules · ${coreOnline ? 'core online' : 'core offline'}`}
++        summary={`${MODULES.length} modules · ${coreOnline ? 'core online' : 'core offline'}${aiStatus?.model ? ' · ' + aiStatus.model : ''}`}
+       >
+         <div className="modules">
+           {MODULES.map(module => <div className="module" key={module.title}>
+@@ -1433,6 +1381,6 @@ export default function App() {
+       </Panel>
+     </section>
+ 
+-    <footer className="hud-foot">JARVIS v0.9.0 · Local vision, approved UI control, web research, file intelligence, terminal approval and voice · Windows 11</footer>
++    <footer className="hud-foot">Local vision, approved UI control, web research, file intelligence, terminal approval and voice · Windows 11</footer>
+   </div>;
+ }
+diff --git a/frontend/src/styles.css b/frontend/src/styles.css
+index 0687b4d..b677b51 100644
+--- a/frontend/src/styles.css
++++ b/frontend/src/styles.css
+@@ -146,59 +146,7 @@ body {
+   flex-direction: column;
+ }
+ 
+-/* ------------------------------------------------------------------ top bar */
+-
+-.top {
+-  position: sticky;
+-  top: 0;
+-  z-index: 6;
+-  display: grid;
+-  grid-template-columns: auto minmax(0, 1fr) auto;
+-  align-items: center;
+-  gap: clamp(12px, 2vw, 28px);
+-  padding: 14px 2px 13px;
+-  border-bottom: 1px solid var(--line);
+-  background: linear-gradient(180deg, rgba(4, 8, 12, 0.94), rgba(4, 8, 12, 0.62));
+-  backdrop-filter: blur(12px);
+-}
+-
+-.top-brand { display: flex; align-items: center; gap: 12px; }
+-
+-.brand-glyph { width: 38px; height: 38px; flex: none; display: block; }
+-.brand-glyph svg { width: 100%; height: 100%; display: block; filter: drop-shadow(0 0 8px rgba(111, 227, 255, 0.45)); animation: reticlePulse 6s ease-in-out infinite; }
+-
+-.brand-text b {
+-  display: block;
+-  font-size: 15px;
+-  font-weight: 600;
+-  letter-spacing: 0.42em;
+-  color: var(--ice);
+-  text-shadow: var(--glow);
+-}
+-
+-.brand-text small { display: block; margin-top: 3px; font-size: 8.5px; letter-spacing: 0.24em; color: var(--muted); }
+-
+-.top-readouts { display: flex; align-items: stretch; min-width: 0; overflow: hidden; }
+-
+-.readout { min-width: 0; padding: 2px 16px; border-left: 1px solid var(--line); display: grid; gap: 2px; }
+-.readout:first-child { border-left: 0; padding-left: 4px; }
+-.readout span { font-size: 8.5px; letter-spacing: 0.22em; color: var(--muted); }
+-
+-.readout strong {
+-  font-family: var(--mono);
+-  font-size: 11.5px;
+-  font-weight: 500;
+-  letter-spacing: 0.06em;
+-  color: var(--cyan-soft);
+-  white-space: nowrap;
+-  overflow: hidden;
+-  text-overflow: ellipsis;
+-}
+-
+-.readout strong.ok { color: var(--ok); }
+-.readout strong.bad { color: var(--bad); }
+-
+-.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
++/* ------------------------------------------------------------------ stage */
+ 
+ .voice-toggle {
+   display: flex;
+@@ -218,21 +166,6 @@ body {
+ .voice-toggle:hover { border-color: var(--line-strong); background: rgba(13, 36, 49, 0.7); }
+ .voice-toggle input { accent-color: var(--cyan); width: 13px; height: 13px; }
+ 
+-.status-pill {
+-  display: inline-flex;
+-  align-items: center;
+-  gap: 7px;
+-  padding: 7px 12px;
+-  border: 1px solid rgba(92, 230, 176, 0.35);
+-  background: rgba(11, 40, 33, 0.55);
+-  color: var(--ok);
+-  font-size: 9px;
+-  letter-spacing: 0.2em;
+-  white-space: nowrap;
+-}
+-
+-.status-pill.bad { border-color: rgba(255, 139, 150, 0.4); background: rgba(48, 18, 22, 0.55); color: var(--bad); }
+-
+ .pulse-dot {
+   width: 6px;
+   height: 6px;
+@@ -255,7 +188,7 @@ body {
+   flex-direction: column;
+   align-items: center;
+   gap: 10px;
+-  padding: clamp(12px, 2.4vh, 24px) 0 4px;
++  padding: clamp(18px, 3.4vh, 34px) 0 4px;
+   text-align: center;
+ }
+ 
+@@ -1308,21 +1241,10 @@ video.viewer-media { object-fit: contain; }
+ 
+ @media (max-width: 1000px) {
+   .drawers { grid-template-columns: 1fr; }
+-  .top { grid-template-columns: auto 1fr; row-gap: 10px; }
+-  .top-readouts { grid-column: 1 / -1; order: 3; overflow-x: auto; padding-bottom: 2px; }
+-  .top-actions { justify-content: flex-end; }
+ }
+ 
+ @media (max-width: 560px) {
+   .hud { padding: 0 12px; }
+-  .top { gap: 10px; padding: 11px 0 10px; }
+-  .brand-glyph { width: 32px; height: 32px; }
+-  .brand-text b { font-size: 13px; letter-spacing: 0.3em; }
+-  /* Five readouts do not fit a phone; keep the three that matter. */
+-  .readout:nth-child(3), .readout:nth-child(4) { display: none; }
+-  .readout { padding: 2px 11px; }
+-  .readout span { white-space: nowrap; }
+-  .readout strong { font-size: 10.5px; overflow: visible; text-overflow: clip; }
+   .stage { padding-top: 16px; }
+   .core { width: min(58vw, 230px); }
+   .composer { flex-direction: column; align-items: stretch; }
+@@ -1343,7 +1265,7 @@ video.viewer-media { object-fit: contain; }
+ @media (prefers-reduced-motion: reduce) {
+   .spin-a, .spin-b, .spin-c, .spin-d, .spokes, .reticle,
+   .backdrop-sweep, .backdrop-scan, .pulse-dot, .thinking i,
+-  .brand-glyph svg, .core-orb, .ring-outer, .ring-mid, .ring-inner, .mic.live {
++  .core-orb, .ring-outer, .ring-mid, .ring-inner, .mic.live {
+     animation: none !important;
+   }
+   .panel, .signal { opacity: 1; animation: none; filter: none; transform: none; }

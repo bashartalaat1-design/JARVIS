@@ -149,8 +149,21 @@ class AppLauncher:
         if len(partial) == 1:
             return ResolveResult("matched", query, app=partial[0])
         if partial:
-            return ResolveResult("ambiguous", query, candidates=self._candidates(partial))
+            # A name that starts with what he said beats one that merely contains
+            # it ("word" -> Word, not WordPad), and the shortest such name wins, so
+            # a plan step does not stall on a list of look-alikes.
+            best = min(partial, key=lambda entry: self._rank(entry, keys))
+            rivals = [entry for entry in partial if self._rank(entry, keys) == self._rank(best, keys)]
+            if len(rivals) == 1:
+                return ResolveResult("matched", query, app=best)
+            return ResolveResult("ambiguous", query, candidates=self._candidates(rivals))
         return ResolveResult("not_found", query)
+
+    @staticmethod
+    def _rank(entry: AppEntry, keys: set[str]) -> tuple[int, int]:
+        name = normalize(entry.name)
+        starts = 0 if any(name.startswith(key) for key in keys) else 1
+        return (starts, len(name))
 
     @staticmethod
     def _candidates(entries: list[AppEntry]) -> tuple[dict[str, str], ...]:

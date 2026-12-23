@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from jarvis.intelligence.ollama_provider import OllamaProvider, OllamaUnavailable
+from jarvis.intelligence.ollama_provider import OllamaProvider, OllamaUnavailable, bounded_history
 
 
 class PlanStep(BaseModel):
@@ -60,11 +60,7 @@ class TaskPlanner:
             "Return only data matching the provided JSON schema."
         )
         messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-        for item in (history or [])[-8:]:
-            role = item.get("role")
-            content = item.get("content", "")
-            if role in {"user", "assistant"} and isinstance(content, str):
-                messages.append({"role": role, "content": content[:1800]})
+        messages.extend(bounded_history(history))
         messages.append({
             "role": "user",
             "content": (

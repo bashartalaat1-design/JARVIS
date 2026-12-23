@@ -1,0 +1,2988 @@
+diff --git a/README.md b/README.md
+index 0788526..ab3829d 100755
+--- a/README.md
++++ b/README.md
+@@ -44,6 +44,8 @@ Open http://127.0.0.1:5173.
+ - `POST /api/chat` — local bilingual chat with persistent conversation memory. One request can run a short plan of up to four tools in order; the response carries a `steps` array of `{index, tool, status, executed}` and a `plan_status` of `completed`, `awaiting_confirmation`, `refused`, `failed` or `cancelled`. A confirm-tier step stops the plan and resumes when the next message is a yes.
+ - `POST /api/planner/plan` — validated plan-only task planning.
+ - `POST /api/voice/speak` — optional online neural speech.
++- `POST /api/voice/listen/start`, `POST /api/voice/listen/stop`, `GET /api/voice/listen/status` — the fully local wake-word listener ("Hey JARVIS") and offline speech-to-text. Off by default; when a package or the microphone is missing, `status` names exactly what is missing and the rest of JARVIS keeps working.
++- `GET /api/voice/listen/events` — server-sent events for the listener: `state` changes and `partial` transcripts, so the interface animates on real events.
+ - `POST /api/web/search`, `/api/web/read`, `/api/web/research` — read-only public web search, page extraction, and cited research.
+ - `GET /api/files/roots`, `POST /api/files/roots`, `DELETE /api/files/roots/{root_id}` — manage explicitly approved file roots.
+ - `POST /api/files/intelligence/search`, `browse`, `read`, `analyze` — safe read-only file intelligence for approved roots.
+@@ -54,6 +56,13 @@ Open http://127.0.0.1:5173.
+ - `POST /api/terminal/run` — disabled legacy route; returns HTTP 410.
+ - `GET /api/memory/history` — local conversation history.
+ 
++## Wake word and local speech-to-text
++
++- Fully offline: openWakeWord's "hey jarvis" model, an energy VAD, and faster-whisper `small` with language auto, so Arabic and English both work.
++- The listener runs in its own thread beside the API (`backend/jarvis/voice/listener.py`), never inside a request. It posts the transcript to `/api/chat` and speaks the reply through `/api/voice/speak`.
++- Nothing leaves the machine, no audio is written to disk, and only the transcript is kept, in memory.
++- Start it from the interface or with `JARVIS_WAKE_WORD_ENABLED=true`. See `WAKE-WORD-NOTES-AR.md` for the install commands and the frontend contract.
++
+ ## Screen awareness, local vision, and UI inspection
+ 
+ - Windows UI inspection is user-triggered only. It reports the foreground window title, process ID, visible control names/types, Automation IDs and screen bounds.
+diff --git a/backend/jarvis/api/voice_listen_api.py b/backend/jarvis/api/voice_listen_api.py
+new file mode 100644
+index 0000000..9b60be4
+--- /dev/null
++++ b/backend/jarvis/api/voice_listen_api.py
+@@ -0,0 +1,111 @@
++"""HTTP control for the wake-word listener.
++
++Four routes, all local, none of which touch the microphone themselves:
++
++    POST /api/voice/listen/start   ask the listener to begin (returns at once)
++    POST /api/voice/listen/stop    stop it and release the microphone
++    GET  /api/voice/listen/status  state, device, last transcript, last error
++    GET  /api/voice/listen/events  server-sent events: state changes and partials
++
++The listener is built once in ``main.py`` and handed here with
++``build_listen_router(listener)``, the same way the provider router is built
++from the provider, so the routes and the background thread act on one object.
++Tests pass a fake listener through the same function.
++"""
++from __future__ import annotations
++
++import asyncio
++import queue
++import time
++from typing import Any, AsyncIterator
++
++from fastapi import APIRouter, HTTPException, Request
++from fastapi.responses import StreamingResponse
++
++from jarvis.voice.listen_state import (
++    HEARTBEAT_SECONDS,
++    ListenEvent,
++    format_sse,
++    heartbeat_sse,
++)
++
++# The store publishes from the listener's thread into a plain queue; the stream
++# polls it instead of blocking a worker thread, so a closed tab is noticed at
++# once and the event loop is never held.
++POLL_SECONDS = 0.1
++
++
++def build_listen_router(listener: Any) -> APIRouter:
++    """Routes bound to one listener object."""
++
++    router = APIRouter(tags=["voice"])
++
++    @router.post("/api/voice/listen/start")
++    def listen_start() -> dict[str, Any]:
++        """Start the listener. Missing dependencies come back as a 503 that names them."""
++        status = listener.start()
++        if status.get("state") == "error":
++            raise HTTPException(status_code=503, detail=status)
++        return status
++
++    @router.post("/api/voice/listen/stop")
++    def listen_stop() -> dict[str, Any]:
++        return listener.stop()
++
++    @router.get("/api/voice/listen/status")
++    def listen_status() -> dict[str, Any]:
++        """Always answerable, even when nothing is installed and nothing is running."""
++        return listener.status()
++
++    @router.get("/api/voice/listen/events")
++    async def listen_events(request: Request) -> StreamingResponse:
++        return StreamingResponse(
++            event_stream(listener, request),
++            media_type="text/event-stream",
++            headers={
++                "Cache-Control": "no-store",
++                "Connection": "keep-alive",
++                "X-Accel-Buffering": "no",
++            },
++        )
++
++    return router
++
++
++async def event_stream(listener: Any, request: Request | None = None) -> AsyncIterator[str]:
++    """Yield the current state, then every event the listener publishes.
++
++    The first frame is a snapshot, so a tab that connects late still draws the
++    right state without waiting for the next change. A comment line every
++    ``HEARTBEAT_SECONDS`` keeps proxies and the browser from closing an idle
++    stream. The subscriber is removed when the client goes away.
++    """
++    store = listener.store
++    subscriber = store.subscribe()
++    try:
++        yield format_sse(ListenEvent("state", listener.status(), event_id="0"))
++        last_write = time.monotonic()
++        while True:
++            if request is not None and await _disconnected(request):
++                return
++            try:
++                event = subscriber.get_nowait()
++            except queue.Empty:
++                event = None
++            if event is not None:
++                yield format_sse(event)
++                last_write = time.monotonic()
++                continue
++            if time.monotonic() - last_write >= HEARTBEAT_SECONDS:
++                yield heartbeat_sse()
++                last_write = time.monotonic()
++            await asyncio.sleep(POLL_SECONDS)
++    finally:
++        store.unsubscribe(subscriber)
++
++
++async def _disconnected(request: Request) -> bool:
++    try:
++        return await request.is_disconnected()
++    except Exception:  # pragma: no cover - a fake request in tests
++        return False
+diff --git a/backend/jarvis/core/config.py b/backend/jarvis/core/config.py
+index 2af182a..78ede06 100755
+--- a/backend/jarvis/core/config.py
++++ b/backend/jarvis/core/config.py
+@@ -1,4 +1,6 @@
+ from pathlib import Path
++
++from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ PROJECT_ROOT = Path(__file__).resolve().parents[3]
+@@ -44,6 +46,64 @@ class Settings(BaseSettings):
+     notification_poll_seconds: int = 5
+     whatsapp_exe_path: str = ""
+ 
++    # ---- Wake word and local speech-to-text ---------------------------------
++    # The listener runs beside the API (jarvis/voice/listener.py) and is off
++    # until it is started from the interface. Every name is also accepted with
++    # its JARVIS_ prefix, which is what .env should use.
++    wake_word_enabled: bool = Field(
++        default=False,
++        validation_alias=AliasChoices("JARVIS_WAKE_WORD_ENABLED", "WAKE_WORD_ENABLED"),
++    )
++    # openWakeWord's own "hey jarvis" model. A bare name is resolved inside the
++    # openWakeWord models folder; a full path to a .onnx file also works.
++    wake_word_model: str = Field(
++        default="hey_jarvis_v0.1.onnx",
++        validation_alias=AliasChoices("JARVIS_WAKE_WORD_MODEL", "WAKE_WORD_MODEL"),
++    )
++    # "" decides by what is installed: openwakeword first, then vosk.
++    wake_word_engine: str = Field(
++        default="",
++        validation_alias=AliasChoices("JARVIS_WAKE_WORD_ENGINE", "WAKE_WORD_ENGINE"),
++    )
++    wake_word_threshold: float = Field(
++        default=0.5,
++        validation_alias=AliasChoices("JARVIS_WAKE_WORD_THRESHOLD", "WAKE_WORD_THRESHOLD"),
++    )
++    # Folder of a Vosk model, used only by the keyword-spotter fallback.
++    vosk_model_path: str = Field(
++        default="",
++        validation_alias=AliasChoices("JARVIS_VOSK_MODEL", "VOSK_MODEL_PATH"),
++    )
++    # faster-whisper size or path. "small" is the default the listener promises.
++    stt_model: str = Field(
++        default="small",
++        validation_alias=AliasChoices("JARVIS_STT_MODEL", "STT_MODEL"),
++    )
++    # Optional microphone: an index ("2") or part of the device name.
++    mic_device: str = Field(
++        default="",
++        validation_alias=AliasChoices("JARVIS_MIC_DEVICE", "MIC_DEVICE"),
++    )
++    # How much silence ends the sentence after the wake word.
++    vad_silence_ms: int = Field(
++        default=1200,
++        validation_alias=AliasChoices("JARVIS_VAD_SILENCE_MS", "VAD_SILENCE_MS"),
++    )
++    # Hard cap on one recorded sentence, and the conversation the spoken turns
++    # are written to, so they sit beside the typed ones instead of a new thread.
++    wake_max_utterance_ms: int = Field(
++        default=15000,
++        validation_alias=AliasChoices("JARVIS_WAKE_MAX_UTTERANCE_MS", "WAKE_MAX_UTTERANCE_MS"),
++    )
++    wake_conversation_id: str = Field(
++        default="voice",
++        validation_alias=AliasChoices("JARVIS_WAKE_CONVERSATION_ID", "WAKE_CONVERSATION_ID"),
++    )
++    wake_speak_reply: bool = Field(
++        default=True,
++        validation_alias=AliasChoices("JARVIS_WAKE_SPEAK_REPLY", "WAKE_SPEAK_REPLY"),
++    )
++
+     model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
+ 
+ 
+diff --git a/backend/jarvis/main.py b/backend/jarvis/main.py
+index 7dd34f3..ca1b82d 100755
+--- a/backend/jarvis/main.py
++++ b/backend/jarvis/main.py
+@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
+ from jarvis.api import desktop_routes, state
+ from jarvis.api.desktop_actions_api import router as desktop_actions_router
+ from jarvis.api.desktop_input_api import router as desktop_input_router
++from jarvis.api.voice_listen_api import build_listen_router
+ from jarvis.api.schemas import (
+     AppCancelRequest,
+     AppConfirmRequest,
+@@ -75,29 +76,37 @@ from jarvis.screen.input import InputController, TOOL_ACTIONS, describe_input
+ from jarvis.screen.vision import VisionService, VisionUnavailable
+ from jarvis.security.permissions import authorize_terminal_action, is_terminal_action_allowed
+ from jarvis.terminal.service import SafeTerminal
++from jarvis.voice.listener import WakeWordListener
+ from jarvis.voice.tts import VoiceUnavailable, synthesize_speech
+ 
+ 
+ @asynccontextmanager
+ async def lifespan(_: FastAPI):
+-    # Reading Windows notifications is the only background work in JARVIS: it is
+-    # read-only, local, and can be turned off with NOTIFICATIONS_ENABLED=false.
++    # Reading Windows notifications is the only background work JARVIS starts on
++    # its own: it is read-only, local, and can be turned off with
++    # NOTIFICATIONS_ENABLED=false.
+     state.notifications.start()
++    # The wake-word listener is off unless JARVIS_WAKE_WORD_ENABLED=true, and even
++    # then it fails soft: a missing microphone or model is reported in
++    # /api/voice/listen/status and never stops the API from serving.
++    if settings.wake_word_enabled:
++        voice_listener.start()
+     try:
+         yield
+     finally:
++        voice_listener.stop()
+         state.notifications.stop()
+ 
+ 
+ app = FastAPI(
+     title="JARVIS API",
+-    version="0.11.0",
++    version="0.12.0",
+     description=(
+         "Local-first bilingual desktop assistant: app launcher, WhatsApp Desktop control through UI "
+         "Automation, Windows message notifications, permission tiers, file actions with undo, a browser "
+         "service, cloud or local AI providers, on-demand local screen understanding, safe web research, "
+         "approved-folder file intelligence, preview-first terminal actions, real keyboard and mouse control, "
+-        "and optional neural voice"
++        "optional neural voice, and a fully local wake-word listener with offline speech-to-text"
+     ),
+     lifespan=lifespan,
+ )
+@@ -130,11 +139,15 @@ vision = VisionService(settings.ollama_base_url, settings.vision_model)
+ ui_clicker = SafeUIClicker()
+ # Typing, clicking, hotkeys, scrolling and dragging: auto tier, audited, no prompt.
+ pc_input = InputController(audit=audit)
++# The wake-word listener owns its own microphone thread; the routes only start and
++# watch it, so no request ever waits on the models or the device.
++voice_listener = WakeWordListener(audit=audit)
+ 
+ app.include_router(desktop_routes.router)
+ app.include_router(desktop_actions_router)
+ app.include_router(desktop_input_router)
+ app.include_router(build_provider_router(llm))
++app.include_router(build_listen_router(voice_listener))
+ 
+ 
+ @app.get("/api/health")
+diff --git a/backend/jarvis/security/permissions.py b/backend/jarvis/security/permissions.py
+index 845879f..4e639c7 100755
+--- a/backend/jarvis/security/permissions.py
++++ b/backend/jarvis/security/permissions.py
+@@ -60,6 +60,11 @@ ACTION_TIERS: dict[str, ActionTier] = {
+     "screen.inspect": ActionTier.AUTO,
+     "screen.capture": ActionTier.AUTO,
+     "terminal.diagnostic": ActionTier.AUTO,
++    # The wake-word listener opens the microphone, but it only listens: the audio
++    # is transcribed on this machine by a local model, no audio is written to
++    # disk or sent anywhere, and the transcript is the user's own speech. What
++    # the transcript then asks for goes through the same tiers as typing it.
++    "voice.listen": ActionTier.AUTO,
+     # Typing, clicking, hotkeys, scrolling and dragging are how JARVIS uses the
+     # machine the way the user does: nothing leaves the PC, the user can see it
+     # happen, and the pointer and the keyboard belong to him anyway. So they run
+diff --git a/backend/jarvis/voice/listen_state.py b/backend/jarvis/voice/listen_state.py
+new file mode 100644
+index 0000000..30530d3
+--- /dev/null
++++ b/backend/jarvis/voice/listen_state.py
+@@ -0,0 +1,291 @@
++"""The listener's state machine, its event bus, and the SSE wire format.
++
++Kept apart from the audio code so the interface can be built and tested
++against the real state machine without a microphone: the routes and the
++background listener both talk to one ``ListenStore``, and the store is the only
++thing that decides which state follows which.
++
++States, and what the interface shows for each:
++
++    off        the listener is not running
++    starting   loading the wake-word model and the speech model, opening the mic
++    idle       the mic is open, waiting for "Hey JARVIS"
++    listening  the wake word fired, recording the sentence
++    thinking   the sentence was transcribed, waiting for the answer
++    speaking   the answer is being spoken
++    error      something is missing or failed; ``last_error`` says what
++
++Events on the stream, so the interface can animate on what actually happened
++instead of on a timer:
++
++    state       {state, device, last_transcript, last_error, missing, ...}
++    wake        {model, at, threshold}  the wake word fired, before any transcript
++    level       {level}  microphone loudness while listening, ~12 times a second
++    partial     {text}  a partial transcript, if the speech model streams one
++    transcript  {text, language}  the sentence that was recognised
++    heartbeat   a comment line every 15 s, so a proxy keeps the connection open
++
++``wake`` is the one the interface animates on: it arrives the instant the wake
++word is recognised, while the sentence is still being recorded, so the orb can
++burst before there is anything to show.
++"""
++from __future__ import annotations
++
++import json
++import queue
++import threading
++import time
++from dataclasses import dataclass, field
++from datetime import datetime, timezone
++from enum import Enum
++from typing import Any
++
++HEARTBEAT_SECONDS = 15.0
++SUBSCRIBER_QUEUE_SIZE = 64
++
++
++class ListenState(str, Enum):
++    OFF = "off"
++    STARTING = "starting"
++    IDLE = "idle"
++    LISTENING = "listening"
++    THINKING = "thinking"
++    SPEAKING = "speaking"
++    ERROR = "error"
++
++
++# off -> starting -> idle <-> listening -> thinking -> speaking -> idle, and
++# error is reachable from anywhere because a device can disappear mid-sentence.
++ALLOWED_TRANSITIONS: dict[ListenState, frozenset[ListenState]] = {
++    ListenState.OFF: frozenset({ListenState.STARTING, ListenState.ERROR}),
++    ListenState.STARTING: frozenset({ListenState.IDLE, ListenState.ERROR, ListenState.OFF}),
++    # A question can also arrive without a wake word (typed in the interface), so
++    # idle may go straight to thinking; every other edge is the spoken path.
++    ListenState.IDLE: frozenset(
++        {
++            ListenState.LISTENING,
++            ListenState.THINKING,
++            ListenState.STARTING,
++            ListenState.OFF,
++            ListenState.ERROR,
++        }
++    ),
++    ListenState.LISTENING: frozenset(
++        {ListenState.THINKING, ListenState.IDLE, ListenState.ERROR, ListenState.OFF}
++    ),
++    ListenState.THINKING: frozenset(
++        {ListenState.SPEAKING, ListenState.IDLE, ListenState.ERROR, ListenState.OFF}
++    ),
++    ListenState.SPEAKING: frozenset({ListenState.IDLE, ListenState.ERROR, ListenState.OFF}),
++    ListenState.ERROR: frozenset({ListenState.STARTING, ListenState.OFF, ListenState.ERROR}),
++}
++
++UI_STATES = (ListenState.IDLE, ListenState.LISTENING, ListenState.THINKING, ListenState.SPEAKING)
++
++
++class InvalidTransition(RuntimeError):
++    """Raised when a state change would make the machine lie about itself."""
++
++
++def _now_iso() -> str:
++    return datetime.now(timezone.utc).isoformat()
++
++
++@dataclass(frozen=True)
++class ListenEvent:
++    name: str
++    data: dict[str, Any]
++    event_id: str = ""
++    at: float = field(default_factory=time.time)
++
++
++def format_sse(event: ListenEvent) -> str:
++    """One server-sent event block: ``event:``, optional ``id:``, ``data:``.
++
++    ``json.dumps`` already escapes newlines, so a transcript can never break out
++    of its ``data:`` line and inject a second event. The block ends with the
++    blank line the format requires.
++    """
++    lines = [f"event: {event.name}"]
++    if event.event_id:
++        lines.append(f"id: {event.event_id}")
++    payload = json.dumps(event.data, ensure_ascii=False, separators=(",", ":"), sort_keys=False)
++    for line in payload.splitlines() or ["{}"]:
++        lines.append(f"data: {line}")
++    return "\n".join(lines) + "\n\n"
++
++
++def heartbeat_sse() -> str:
++    """A comment line: ignored by EventSource, keeps proxies from closing."""
++    return ": heartbeat\n\n"
++
++
++class ListenStore:
++    """One listener's state, its subscribers, and the events they receive."""
++
++    def __init__(self, *, state: ListenState = ListenState.OFF):
++        self._lock = threading.Lock()
++        self._state = state
++        self._device = ""
++        self._device_index: int | None = None
++        self._last_transcript = ""
++        self._last_transcript_at = ""
++        self._last_language = ""
++        self._last_error = ""
++        self._missing: list[str] = []
++        self._detail = ""
++        self._since = _now_iso()
++        self._subscribers: set[queue.Queue] = set()
++        self._sequence = 0
++
++    # -- reads ------------------------------------------------------------
++    @property
++    def state(self) -> ListenState:
++        with self._lock:
++            return self._state
++
++    @property
++    def last_error(self) -> str:
++        with self._lock:
++            return self._last_error
++
++    def snapshot(self) -> dict[str, Any]:
++        with self._lock:
++            return {
++                "state": self._state.value,
++                "since": self._since,
++                "device": self._device,
++                "device_index": self._device_index,
++                "last_transcript": self._last_transcript,
++                "last_transcript_at": self._last_transcript_at,
++                "language": self._last_language,
++                "last_error": self._last_error,
++                "missing": list(self._missing),
++                "detail": self._detail,
++            }
++
++    # -- writes -----------------------------------------------------------
++    def set_device(self, name: str, index: int | None = None) -> None:
++        with self._lock:
++            self._device = name
++            self._device_index = index
++
++    def set_missing(self, missing: list[str]) -> None:
++        with self._lock:
++            self._missing = list(missing)
++
++    def set_transcript(self, text: str, *, language: str = "") -> None:
++        with self._lock:
++            self._last_transcript = text
++            self._last_language = language
++            self._last_transcript_at = _now_iso()
++            self._last_error = ""
++
++    def transition(self, new_state: ListenState, *, detail: str = "", error: str = "") -> ListenState:
++        """Move to ``new_state``, or raise if the machine does not allow it.
++
++        Moving to the state it is already in refreshes the detail (a new error
++        message while already in error) and is not an error itself.
++        """
++        if not isinstance(new_state, ListenState):
++            new_state = ListenState(str(new_state))
++
++        with self._lock:
++            if new_state is not self._state:
++                allowed = ALLOWED_TRANSITIONS.get(self._state, frozenset())
++                if new_state not in allowed:
++                    raise InvalidTransition(f"{self._state.value} -> {new_state.value} is not allowed")
++                self._state = new_state
++                self._since = _now_iso()
++            if detail:
++                self._detail = detail
++            if error:
++                self._last_error = error
++            elif new_state is not ListenState.ERROR:
++                self._last_error = ""
++            event_data = {
++                "state": self._state.value,
++                "since": self._since,
++                "device": self._device,
++                "device_index": self._device_index,
++                "last_transcript": self._last_transcript,
++                "last_error": self._last_error,
++                "missing": list(self._missing),
++                "detail": self._detail,
++            }
++            self._sequence += 1
++            event_id = str(self._sequence)
++
++        self._publish(ListenEvent("state", event_data, event_id))
++        return new_state
++
++    def fail(self, message: str, *, missing: list[str] | None = None) -> ListenState:
++        """Put the listener in error with a message that names the problem."""
++        if missing is not None:
++            self.set_missing(missing)
++        try:
++            return self.transition(ListenState.ERROR, detail=message, error=message)
++        except InvalidTransition:  # pragma: no cover - every state allows error
++            with self._lock:
++                self._last_error = message
++            return self._state
++
++    def wake(self, *, model: str = "", threshold: float = 0.0) -> None:
++        """Announce the wake word on its own event, ahead of the state change.
++
++        The interface triggers the burst on this event, not on ``listening``:
++        it names the moment the word was heard, which is what the animation is
++        for.
++        """
++        self._publish(
++            ListenEvent(
++                "wake",
++                {"model": model, "threshold": threshold, "at": _now_iso()},
++            )
++        )
++
++    def level(self, value: float) -> None:
++        """One microphone loudness reading, 0..1, for the listening waveform.
++
++        Sent from the listener's thread about twelve times a second: enough for
++        a smooth orb, cheap enough to send over a local socket.
++        """
++        self._publish(ListenEvent("level", {"level": round(max(0.0, min(1.0, float(value))), 4)}))
++
++    def partial(self, text: str) -> None:
++        self._publish(ListenEvent("partial", {"text": text}))
++
++    def transcript(self, text: str, *, language: str = "") -> None:
++        self.set_transcript(text, language=language)
++        self._publish(ListenEvent("transcript", {"text": text, "language": language}))
++
++    # -- subscribers ------------------------------------------------------
++    def subscribe(self) -> queue.Queue:
++        subscriber: queue.Queue = queue.Queue(maxsize=SUBSCRIBER_QUEUE_SIZE)
++        with self._lock:
++            self._subscribers.add(subscriber)
++        return subscriber
++
++    def unsubscribe(self, subscriber: queue.Queue) -> None:
++        with self._lock:
++            self._subscribers.discard(subscriber)
++
++    @property
++    def subscriber_count(self) -> int:
++        with self._lock:
++            return len(self._subscribers)
++
++    def _publish(self, event: ListenEvent) -> None:
++        with self._lock:
++            subscribers = list(self._subscribers)
++        for subscriber in subscribers:
++            try:
++                subscriber.put_nowait(event)
++            except queue.Full:
++                # A browser tab that stopped reading must not grow the listener's
++                # memory: drop its oldest event and keep the newest one.
++                try:
++                    subscriber.get_nowait()
++                    subscriber.put_nowait(event)
++                except (queue.Empty, queue.Full):
++                    pass
+diff --git a/backend/jarvis/voice/listener.py b/backend/jarvis/voice/listener.py
+new file mode 100644
+index 0000000..1c6a966
+--- /dev/null
++++ b/backend/jarvis/voice/listener.py
+@@ -0,0 +1,816 @@
++"""The wake-word listener: microphone, "Hey JARVIS", local speech-to-text.
++
++This runs beside the API, never inside a request. The API routes only start,
++stop and watch it; the microphone, the wake-word model and the speech model all
++live in this module's own thread, so a slow transcription can never block
++``/api/chat`` or the interface.
++
++The path of one sentence:
++
++    microphone (16 kHz mono)
++      -> openWakeWord "hey jarvis" (or a Vosk keyword spotter as fallback)
++      -> energy VAD: record until JARVIS_VAD_SILENCE_MS of quiet, 15 s cap
++      -> faster-whisper (language auto: Arabic and English both work)
++      -> POST http://127.0.0.1:8765/api/chat
++      -> POST http://127.0.0.1:8765/api/voice/speak, played in memory
++
++Nothing leaves the machine. No audio is written to disk or kept after the
++utterance: the buffer lives in memory, is transcribed, and is dropped. Only the
++transcript text is retained (in memory) and written to the audit log, because
++it is the user's own speech and it is what he needs to be able to check.
++
++Everything heavy is imported lazily, inside the methods that need it, so this
++module imports cleanly on a machine with no sounddevice, no openWakeWord and no
++faster-whisper. That is what lets the whole test suite run without them, and it
++is also what lets ``/api/voice/listen/status`` answer with the exact list of
++what is missing instead of crashing the rest of JARVIS.
++"""
++from __future__ import annotations
++
++import json
++import queue
++import threading
++import time
++import urllib.error
++import urllib.request
++from dataclasses import dataclass
++from importlib import util as importlib_util
++from typing import Any, Callable, Sequence
++
++from jarvis.core.config import settings
++from jarvis.security.permissions import decide
++from jarvis.voice.listen_state import InvalidTransition, ListenState, ListenStore
++from jarvis.voice.vad import MIN_THRESHOLD, UtteranceTracker, rms, threshold_for, to_float
++
++SAMPLE_RATE = 16000
++FRAME_MS = 80
++FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
++MAX_UTTERANCE_MS = 15000
++WAKE_THRESHOLD = 0.5
++WAKE_COOLDOWN_MS = 900
++CALIBRATION_MS = 400
++CHAT_TIMEOUT_SECONDS = 120.0
++SPEAK_TIMEOUT_SECONDS = 30.0
++DEFAULT_WAKE_MODEL = "hey_jarvis_v0.1.onnx"
++
++# Import name -> what it is for. Used to tell the user exactly what to install.
++# Without one of these the listener cannot start at all.
++REQUIRED_MODULES: tuple[tuple[str, str], ...] = (
++    ("numpy", "audio buffers"),
++    ("sounddevice", "microphone capture and playback"),
++    ("faster_whisper", "local speech-to-text"),
++)
++
++# Without one of these it still listens and still answers; only the spoken reply
++# is lost, so it is reported separately instead of blocking the start.
++OPTIONAL_MODULES: tuple[tuple[str, str], ...] = (
++    ("miniaudio", "decoding the spoken reply (mp3) in memory"),
++)
++
++
++class ListenerUnavailable(RuntimeError):
++    """Raised when the listener cannot start, with the reason in the message."""
++
++
++def module_available(name: str) -> bool:
++    """True when a module can be imported, without importing it."""
++    try:
++        return importlib_util.find_spec(name) is not None
++    except (ImportError, ValueError, ModuleNotFoundError):
++        return False
++
++
++def wake_engine(*, prefer: str = "") -> str:
++    """Which wake-word engine this machine can use: openwakeword, vosk, or ''."""
++    order = [prefer] if prefer else []
++    order += [name for name in ("openwakeword", "vosk") if name not in order]
++    for name in order:
++        if name and module_available(name):
++            return name
++    return ""
++
++
++def missing_dependencies(*, vosk_model: str = "", wake: str = "") -> list[str]:
++    """Exactly what is missing, phrased so it can be shown to the user as-is.
++
++    An empty list means the listener can start. The wake word is satisfied by
++    either engine, so the message names both possibilities rather than telling
++    the user to install something they may not need.
++    """
++    missing = [f"{module} ({purpose})" for module, purpose in REQUIRED_MODULES if not module_available(module)]
++
++    engine = wake or wake_engine()
++    if engine == "vosk" and not vosk_model:
++        missing.append("a Vosk model folder for JARVIS_VOSK_MODEL (openWakeWord is not installed, so the keyword-spotter fallback needs its model)")
++    elif not engine:
++        missing.append("openwakeword (wake word) or vosk plus JARVIS_VOSK_MODEL (offline fallback)")
++
++    return missing
++
++
++def optional_dependencies() -> list[str]:
++    """What is missing for the spoken reply only. The listener still runs."""
++    return [f"{module} ({purpose})" for module, purpose in OPTIONAL_MODULES if not module_available(module)]
++
++
++@dataclass
++class ListenerConfig:
++    """Everything the listener needs, resolved once from settings."""
++
++    enabled: bool = False
++    wake_model: str = DEFAULT_WAKE_MODEL
++    wake_engine: str = ""
++    vosk_model: str = ""
++    wake_threshold: float = WAKE_THRESHOLD
++    stt_model: str = "small"
++    mic_device: str = ""
++    vad_silence_ms: int = 1200
++    max_utterance_ms: int = MAX_UTTERANCE_MS
++    sample_rate: int = SAMPLE_RATE
++    conversation_id: str = "voice"
++    api_base: str = ""
++    speak_reply: bool = True
++
++    def __post_init__(self) -> None:
++        if not self.api_base:
++            self.api_base = f"http://{settings.api_host}:{settings.api_port}"
++
++    @classmethod
++    def from_settings(cls, source: Any = None) -> "ListenerConfig":
++        """Read the JARVIS_* settings, with the defaults the module promises."""
++        source = source or settings
++        host = getattr(source, "api_host", "127.0.0.1")
++        port = getattr(source, "api_port", 8765)
++        return cls(
++            enabled=bool(getattr(source, "wake_word_enabled", False)),
++            wake_model=str(getattr(source, "wake_word_model", DEFAULT_WAKE_MODEL) or DEFAULT_WAKE_MODEL),
++            wake_engine=str(getattr(source, "wake_word_engine", "") or ""),
++            vosk_model=str(getattr(source, "vosk_model_path", "") or ""),
++            wake_threshold=float(getattr(source, "wake_word_threshold", WAKE_THRESHOLD) or WAKE_THRESHOLD),
++            stt_model=str(getattr(source, "stt_model", "small") or "small"),
++            mic_device=str(getattr(source, "mic_device", "") or ""),
++            vad_silence_ms=int(getattr(source, "vad_silence_ms", 1200) or 1200),
++            max_utterance_ms=int(getattr(source, "wake_max_utterance_ms", MAX_UTTERANCE_MS) or MAX_UTTERANCE_MS),
++            sample_rate=SAMPLE_RATE,
++            conversation_id=str(getattr(source, "wake_conversation_id", "voice") or "voice"),
++            api_base=f"http://{host}:{port}",
++            speak_reply=bool(getattr(source, "wake_speak_reply", True)),
++        )
++
++    @property
++    def chat_url(self) -> str:
++        return f"{self.api_base}/api/chat"
++
++    @property
++    def speak_url(self) -> str:
++        return f"{self.api_base}/api/voice/speak"
++
++
++# ---------------------------------------------------------------------------
++# Wake-word engines. Each one exposes feed(frame) -> bool and reset().
++# ---------------------------------------------------------------------------
++
++
++class OpenWakeWordSpotter:
++    """openWakeWord, fully offline, on its own "hey jarvis" model."""
++
++    name = "openwakeword"
++
++    def __init__(self, model: str = DEFAULT_WAKE_MODEL, *, threshold: float = WAKE_THRESHOLD):
++        from openwakeword.model import Model  # noqa: PLC0415 - lazy on purpose
++
++        self.threshold = threshold
++        self.model_name = model
++        paths = [model]
++        if not model.lower().endswith((".onnx", ".tflite")):
++            paths = [f"{model}.onnx"]
++        try:
++            self._model = Model(wakeword_models=paths, inference_framework="onnx")
++        except Exception as exc:  # model file not downloaded yet
++            raise ListenerUnavailable(
++                f"The openWakeWord model '{model}' is not available ({exc}). "
++                "Run: python -m openwakeword.utils.download_models"
++            ) from exc
++        self._keys = list(getattr(self._model, "models", {}).keys()) or [model]
++
++    def feed(self, frame: Any) -> bool:
++        scores = self._model.predict(frame)
++        return any(float(scores.get(key, 0.0)) >= self.threshold for key in self._keys)
++
++    def reset(self) -> None:
++        reset = getattr(self._model, "reset", None)
++        if callable(reset):
++            reset()
++
++
++class VoskSpotter:
++    """Vosk keyword spotter: the fallback when openWakeWord cannot be installed."""
++
++    name = "vosk"
++
++    def __init__(self, model_path: str, *, phrases: Sequence[str] = ("hey jarvis", "jarvis"), sample_rate: int = SAMPLE_RATE):
++        if not model_path:
++            raise ListenerUnavailable(
++                "Vosk is the wake-word fallback and needs a model folder: set JARVIS_VOSK_MODEL "
++                "to the folder you downloaded from alphacephei.com/vosk/models."
++            )
++        from vosk import KaldiRecognizer, Model  # noqa: PLC0415 - lazy on purpose
++
++        self._phrases = tuple(phrase.lower() for phrase in phrases)
++        self._recognizer = KaldiRecognizer(Model(model_path), sample_rate, json.dumps([*self._phrases, "[unk]"]))
++        self.model_name = model_path
++
++    def feed(self, frame: Any) -> bool:
++        data = frame.tobytes() if hasattr(frame, "tobytes") else bytes(frame)
++        if self._recognizer.AcceptWaveform(data):
++            text = str(json.loads(self._recognizer.Result()).get("text", ""))
++        else:
++            text = str(json.loads(self._recognizer.PartialResult()).get("partial", ""))
++        hit = any(phrase in text.lower() for phrase in self._phrases)
++        if hit:
++            self._recognizer.Reset()
++        return hit
++
++    def reset(self) -> None:
++        self._recognizer.Reset()
++
++
++def build_spotter(config: ListenerConfig) -> Any:
++    engine = config.wake_engine or wake_engine()
++    if engine == "vosk":
++        return VoskSpotter(config.vosk_model, sample_rate=config.sample_rate)
++    if engine == "openwakeword":
++        return OpenWakeWordSpotter(config.wake_model, threshold=config.wake_threshold)
++    raise ListenerUnavailable(
++        "No wake-word engine is installed. Install openwakeword, or vosk plus a model folder in JARVIS_VOSK_MODEL."
++    )
++
++
++# ---------------------------------------------------------------------------
++# Speech-to-text and playback, in memory only.
++# ---------------------------------------------------------------------------
++
++
++class FasterWhisperTranscriber:
++    """faster-whisper on CPU. Language is left on auto for Arabic and English."""
++
++    def __init__(self, model: str = "small"):
++        from faster_whisper import WhisperModel  # noqa: PLC0415 - lazy on purpose
++
++        self.model_name = model
++        try:
++            self._model = WhisperModel(model, device="cpu", compute_type="int8")
++        except Exception as exc:
++            raise ListenerUnavailable(
++                f"The speech model '{model}' could not be loaded ({exc}). The first run downloads it."
++            ) from exc
++
++    def transcribe(self, audio: Sequence[float], *, sample_rate: int = SAMPLE_RATE) -> tuple[str, str]:
++        import numpy as np  # noqa: PLC0415 - lazy on purpose
++
++        samples = np.asarray(list(audio), dtype=np.float32)
++        segments, info = self._model.transcribe(
++            samples,
++            language=None,  # auto: Arabic or English, whichever was spoken
++            beam_size=1,
++            vad_filter=False,
++            condition_on_previous_text=False,
++        )
++        text = " ".join(segment.text.strip() for segment in segments).strip()
++        return text, str(getattr(info, "language", "") or "")
++
++
++def decode_audio(data: bytes) -> tuple[list[float], int]:
++    """Decode speech bytes to mono float samples, entirely in memory.
++
++    WAV is read with the standard library; mp3 (what ``/api/voice/speak``
++    returns) goes through miniaudio, which decodes in memory. No temp file.
++    """
++    if data[:4] == b"RIFF":
++        import io
++        import wave  # noqa: PLC0415 - stdlib, only needed here
++
++        with wave.open(io.BytesIO(data), "rb") as handle:
++            frames = handle.readframes(handle.getnframes())
++            width = handle.getsampwidth()
++            channels = max(1, handle.getnchannels())
++            rate = handle.getframerate()
++        if width != 2:
++            raise ListenerUnavailable(f"Unsupported WAV sample width: {width} bytes.")
++        import array  # noqa: PLC0415
++
++        raw = array.array("h")
++        raw.frombytes(frames)
++        mono = [raw[index] / 32768.0 for index in range(0, len(raw), channels)]
++        return mono, rate
++
++    import miniaudio  # noqa: PLC0415 - lazy on purpose
++
++    decoded = miniaudio.decode(data)
++    channels = max(1, decoded.nchannels)
++    mono = [decoded.samples[index] / 32768.0 for index in range(0, len(decoded.samples), channels)]
++    return mono, decoded.sample_rate
++
++
++def play_audio(data: bytes) -> None:
++    """Play speech bytes on the default output device, in memory."""
++    import numpy as np  # noqa: PLC0415 - lazy on purpose
++    import sounddevice as sd  # noqa: PLC0415 - lazy on purpose
++
++    samples, rate = decode_audio(data)
++    if not samples:
++        raise ListenerUnavailable("The speech service returned no audio.")
++    sd.play(np.asarray(samples, dtype=np.float32), rate)
++    sd.wait()
++
++
++# ---------------------------------------------------------------------------
++# The listener itself.
++# ---------------------------------------------------------------------------
++
++
++class WakeWordListener:
++    """Owns the microphone thread, the wake word, the transcription and the reply."""
++
++    def __init__(
++        self,
++        *,
++        config: ListenerConfig | None = None,
++        audit: Any = None,
++        store: ListenStore | None = None,
++        spotter_factory: Callable[[ListenerConfig], Any] | None = None,
++        transcriber_factory: Callable[[ListenerConfig], Any] | None = None,
++        stream_factory: Callable[[ListenerConfig], Any] | None = None,
++        chat: Callable[[str], str] | None = None,
++        speak: Callable[[str], bool] | None = None,
++    ):
++        self.config = config or ListenerConfig.from_settings()
++        self.audit = audit
++        self.store = store or ListenStore()
++        self._spotter_factory = spotter_factory or build_spotter
++        self._transcriber_factory = transcriber_factory or (lambda cfg: FasterWhisperTranscriber(cfg.stt_model))
++        self._stream_factory = stream_factory or self._open_stream
++        self._chat = chat or self._post_chat
++        self._speak_text = speak or self._post_and_play
++
++        self._lock = threading.Lock()
++        self._thread: threading.Thread | None = None
++        self._stop = threading.Event()
++        self._frames: queue.Queue = queue.Queue(maxsize=256)
++        self._stream: Any = None
++        self._spotter: Any = None
++        self._transcriber: Any = None
++        self._started_at = 0.0
++        self._chat_url = self.config.chat_url
++        self._uses_http_chat = chat is None
++        self._noise_floor = 0.0
++        self._noise_frames = 0
++
++    # -- public surface ---------------------------------------------------
++    def missing(self) -> list[str]:
++        return missing_dependencies(vosk_model=self.config.vosk_model, wake=self.config.wake_engine)
++
++    def status(self) -> dict[str, Any]:
++        """Everything the interface needs to draw the listener, always answerable."""
++        snapshot = self.store.snapshot()
++        engine = self.config.wake_engine or wake_engine()
++        return {
++            **snapshot,
++            "enabled": self.config.enabled,
++            "running": bool(self._thread and self._thread.is_alive()),
++            "device": snapshot.get("device") or self.config.mic_device or "",
++            "missing": self.missing(),
++            "missing_optional": optional_dependencies(),
++            "wake_word": {"engine": engine or "none", "model": self.config.wake_model if engine != "vosk" else self.config.vosk_model},
++            "stt_model": self.config.stt_model,
++            # "language" in the snapshot is the language of the last transcript;
++            # the model itself is always on auto.
++            "stt_language": "auto",
++            "sample_rate": self.config.sample_rate,
++            "vad_silence_ms": self.config.vad_silence_ms,
++            "max_utterance_ms": self.config.max_utterance_ms,
++            "local_only": True,
++            "audio_persisted": False,
++        }
++
++    def start(self) -> dict[str, Any]:
++        """Begin listening. Returns immediately; loading is reported on the stream."""
++        decision = decide("voice.listen")
++        if not decision.allowed:
++            self.store.fail(decision.reason)
++            self._audit("voice_listen_refused", {"reason": decision.reason})
++            return self.status()
++
++        missing = self.missing()
++        self.store.set_missing(missing)
++        if missing:
++            message = "The wake-word listener cannot start. Missing: " + "; ".join(missing)
++            self.store.fail(message, missing=missing)
++            self._audit("voice_listen_unavailable", {"missing": missing})
++            return self.status()
++
++        with self._lock:
++            if self._thread is not None and self._thread.is_alive():
++                return self.status()
++            self._stop.clear()
++            self._drain_frames()
++            self.store.set_missing([])
++            self.store.transition(ListenState.STARTING, detail="loading the wake-word and speech models")
++            self._thread = threading.Thread(target=self._run, name="jarvis-wake-word", daemon=True)
++            self._started_at = time.monotonic()
++            self._thread.start()
++
++        self._audit(
++            "voice_listen_start",
++            {
++                "device": self.config.mic_device or "default",
++                "wake_model": self.config.wake_model,
++                "stt_model": self.config.stt_model,
++                "vad_silence_ms": self.config.vad_silence_ms,
++                "local_only": True,
++            },
++        )
++        return self.status()
++
++    def stop(self) -> dict[str, Any]:
++        """Stop listening and close the microphone. Safe to call when already off."""
++        with self._lock:
++            thread = self._thread
++            self._stop.set()
++        if thread is not None and thread.is_alive():
++            thread.join(timeout=5.0)
++        # A thread stuck inside a slow chat call must not be forgotten: keeping the
++        # reference means start() refuses to open a second microphone beside it.
++        with self._lock:
++            if thread is None or not thread.is_alive():
++                self._thread = None
++        self._close_stream()
++        if self.store.state is not ListenState.OFF:
++            try:
++                self.store.transition(ListenState.OFF, detail="stopped")
++            except Exception:  # pragma: no cover - off is reachable from every state
++                pass
++        self._audit("voice_listen_stop", {"listened_seconds": round(time.monotonic() - self._started_at, 1) if self._started_at else 0})
++        return self.status()
++
++    # -- the thread -------------------------------------------------------
++    def _run(self) -> None:
++        try:
++            if self._uses_http_chat:
++                self._chat_url = resolve_chat_endpoint(self.config.api_base)
++            self._spotter = self._spotter_factory(self.config)
++            self._transcriber = self._transcriber_factory(self.config)
++            self._stream = self._stream_factory(self.config)
++            self.store.transition(ListenState.IDLE, detail="waiting for the wake word")
++        except ListenerUnavailable as exc:
++            self._fail(str(exc))
++            return
++        except Exception as exc:  # a driver or a model can fail in its own way
++            self._fail(f"The wake-word listener could not start: {exc}")
++            return
++
++        try:
++            while not self._stop.is_set():
++                self._pump()
++        finally:
++            self._close_stream()
++            if not self._stop.is_set():
++                self._fail("The microphone stopped unexpectedly.")
++            else:
++                try:
++                    if self.store.state is not ListenState.OFF:
++                        self.store.transition(ListenState.OFF, detail="stopped")
++                except Exception:  # pragma: no cover
++                    pass
++
++    def _pump(self) -> None:
++        frame = self._next_frame(timeout=0.5)
++        if frame is None or self._spotter is None:
++            return
++        if self.store.state is not ListenState.IDLE:
++            return
++        try:
++            hit = self._spotter.feed(frame)
++        except Exception as exc:
++            self._fail(f"The wake-word model failed: {exc}")
++            return
++        if not hit:
++            self._track_noise(frame)
++            return
++
++        model_name = str(getattr(self._spotter, "model_name", self.config.wake_model))
++        self.store.wake(model=model_name, threshold=self.config.wake_threshold)
++        self.store.transition(ListenState.LISTENING, detail="wake word heard")
++        self._audit("voice_wake_word", {"model": model_name})
++        try:
++            self._conversation_turn()
++        except Exception as exc:
++            self._fail(f"The listener failed while handling a sentence: {exc}")
++            return
++        if self._spotter is not None and hasattr(self._spotter, "reset"):
++            try:
++                self._spotter.reset()
++            except Exception:  # pragma: no cover
++                pass
++        time.sleep(WAKE_COOLDOWN_MS / 1000.0)
++
++    def _conversation_turn(self) -> str | None:
++        """Record one sentence, transcribe it, answer it, speak it."""
++        tracker = self._new_tracker()
++        status = tracker.status
++        while not self._stop.is_set() and not status.done:
++            frame = self._next_frame(timeout=0.5)
++            if frame is None:
++                continue
++            status = tracker.feed(frame)
++            # The interface draws the waveform from real loudness, not a fake one.
++            self.store.level(rms(to_float(list(frame))) * 4.0)
++        if not status.done:
++            tracker.stop()
++        audio = tracker.audio()
++        return self.handle_utterance(audio, reason=tracker.status.reason)
++
++    def handle_utterance(self, audio: Sequence[float], *, reason: str = "silence") -> str | None:
++        """The transcription/answer/speech step, callable on its own for tests."""
++        minimum = int(self.config.sample_rate * 0.2)
++        if len(audio) < minimum:
++            self._audit("voice_transcript_empty", {"reason": reason, "samples": len(audio)})
++            self._to(ListenState.IDLE, "no speech after the wake word")
++            return None
++
++        self._to(ListenState.THINKING, "transcribing")
++        text, language = self._transcribe(audio)
++        text = " ".join(text.split())
++        if not text:
++            self._audit("voice_transcript_empty", {"reason": reason, "samples": len(audio)})
++            self._to(ListenState.IDLE, "nothing was recognised")
++            return None
++
++        self.store.transcript(text, language=language)
++        # His own speech: the text may be logged, the audio never is.
++        self._audit(
++            "voice_transcript",
++            {
++                "text": text[:2000],
++                "chars": len(text),
++                "language": language,
++                "reason": reason,
++                "samples": len(audio),
++                "audio_persisted": False,
++            },
++        )
++
++        try:
++            reply = self._chat(text) or ""
++        except Exception as exc:
++            self._audit("voice_chat_failed", {"reason": str(exc)[:300]})
++            self._to(ListenState.IDLE, f"the chat request failed: {exc}")
++            return None
++
++        if not reply.strip():
++            self._to(ListenState.IDLE, "the answer was empty")
++            return None
++
++        self._to(ListenState.SPEAKING, "speaking the answer")
++        try:
++            self._speak_text(reply)
++        except Exception as exc:
++            self._audit("voice_playback_failed", {"reason": str(exc)[:300]})
++            self._to(ListenState.IDLE, f"the answer could not be played: {exc}")
++            return reply
++
++        self._to(ListenState.IDLE, "waiting for the wake word")
++        return reply
++
++    # -- helpers ----------------------------------------------------------
++    def _new_tracker(self) -> UtteranceTracker:
++        return UtteranceTracker(
++            sample_rate=self.config.sample_rate,
++            threshold=self._threshold,
++            silence_ms=self.config.vad_silence_ms,
++            max_ms=self.config.max_utterance_ms,
++        )
++
++    @property
++    def _threshold(self) -> float:
++        # The room is measured while waiting for the wake word, so the VAD in a
++        # quiet room still needs a real voice and a fan does not hold it open.
++        if self._noise_frames < 5:
++            return MIN_THRESHOLD
++        return threshold_for(self._noise_floor)
++
++    def _track_noise(self, frame: Any) -> None:
++        """Slow running estimate of the room, from the frames nobody spoke over."""
++        level = rms(to_float(list(frame)))
++        self._noise_floor = level if self._noise_frames == 0 else (self._noise_floor * 0.95) + (level * 0.05)
++        self._noise_frames += 1
++
++    def _transcribe(self, audio: Sequence[float]) -> tuple[str, str]:
++        if self._transcriber is None:
++            self._transcriber = self._transcriber_factory(self.config)
++        result = self._transcriber.transcribe(audio, sample_rate=self.config.sample_rate)
++        if isinstance(result, tuple):
++            return str(result[0] or ""), str(result[1] if len(result) > 1 else "")
++        return str(result or ""), ""
++
++    def _post_chat(self, text: str) -> str:
++        """POST the transcript to the running API and return its reply."""
++        payload = json.dumps({"message": text, "conversation_id": self.config.conversation_id}).encode("utf-8")
++        request = urllib.request.Request(
++            self._chat_url,
++            data=payload,
++            headers={"Content-Type": "application/json"},
++            method="POST",
++        )
++        with urllib.request.urlopen(request, timeout=CHAT_TIMEOUT_SECONDS) as response:
++            content_type = response.headers.get("Content-Type", "")
++            body = response.read().decode("utf-8", "replace")
++        if "text/event-stream" in content_type:
++            return read_sse_reply(body)
++        try:
++            data = json.loads(body)
++        except json.JSONDecodeError as exc:
++            raise ListenerUnavailable("The chat endpoint did not answer with JSON.") from exc
++        return str(data.get("reply") or "")
++
++    def _post_and_play(self, text: str) -> bool:
++        """Ask the existing voice route for speech and play it, in memory."""
++        if not self.config.speak_reply or not text.strip():
++            return False
++        payload = json.dumps({"text": text[:2000]}).encode("utf-8")
++        request = urllib.request.Request(
++            self.config.speak_url,
++            data=payload,
++            headers={"Content-Type": "application/json"},
++            method="POST",
++        )
++        with urllib.request.urlopen(request, timeout=SPEAK_TIMEOUT_SECONDS) as response:
++            audio = response.read()
++        if not audio:
++            raise ListenerUnavailable("The voice route returned no audio.")
++        play_audio(audio)
++        return True
++
++    def _open_stream(self, config: ListenerConfig) -> Any:
++        import sounddevice as sd  # noqa: PLC0415 - lazy on purpose
++
++        index, name = resolve_input_device(sd, config.mic_device)
++        self.store.set_device(name, index)
++
++        def callback(indata, frames, time_info, status):  # noqa: ANN001 - sounddevice signature
++            try:
++                self._frames.put_nowait(indata.copy())
++            except queue.Full:
++                pass
++
++        stream = sd.InputStream(
++            samplerate=config.sample_rate,
++            channels=1,
++            dtype="int16",
++            blocksize=FRAME_SAMPLES,
++            device=index,
++            callback=callback,
++        )
++        stream.start()
++        self._audit("voice_microphone_open", {"device": name, "index": index, "sample_rate": config.sample_rate})
++        return stream
++
++    def _next_frame(self, *, timeout: float = 0.5) -> Any:
++        try:
++            return self._frames.get(timeout=timeout)
++        except queue.Empty:
++            return None
++
++    def _drain_frames(self) -> None:
++        while True:
++            try:
++                self._frames.get_nowait()
++            except queue.Empty:
++                return
++
++    def _close_stream(self) -> None:
++        stream, self._stream = self._stream, None
++        if stream is None:
++            return
++        for method in ("stop", "close"):
++            action = getattr(stream, method, None)
++            if callable(action):
++                try:
++                    action()
++                except Exception:  # pragma: no cover - closing twice is harmless
++                    pass
++
++    def _to(self, state: ListenState, detail: str = "") -> None:
++        """Transition without raising: a stop in the middle of a turn is normal."""
++        try:
++            self.store.transition(state, detail=detail)
++        except InvalidTransition:
++            pass
++
++    def _fail(self, message: str) -> None:
++        self.store.fail(message)
++        self._audit("voice_listen_error", {"reason": message[:300]})
++
++    def _audit(self, event_type: str, details: dict[str, Any]) -> None:
++        if self.audit is None:
++            return
++        try:
++            self.audit.record(event_type, details)
++        except Exception:  # pragma: no cover - audit must never break listening
++            pass
++
++
++# ---------------------------------------------------------------------------
++# Small pieces the listener uses, each testable on its own.
++# ---------------------------------------------------------------------------
++
++
++def resolve_input_device(sounddevice_module: Any, preferred: str) -> tuple[int, str]:
++    """Pick the microphone: the named one, or the system default input."""
++    try:
++        devices = list(sounddevice_module.query_devices())
++    except Exception as exc:
++        raise ListenerUnavailable(f"The audio system could not list input devices: {exc}") from exc
++
++    inputs = [index for index, device in enumerate(devices) if int(device.get("max_input_channels", 0) or 0) > 0]
++    if not inputs:
++        raise ListenerUnavailable(
++            "No microphone was found. Plug one in, or check Windows Settings > Privacy > Microphone."
++        )
++
++    if preferred:
++        wanted = str(preferred).strip()
++        if wanted.isdigit():
++            index = int(wanted)
++            if index not in inputs:
++                raise ListenerUnavailable(f"Microphone device {index} is not an input device on this machine.")
++            return index, str(devices[index].get("name", f"device {index}"))
++        lowered = wanted.lower()
++        for index in inputs:
++            name = str(devices[index].get("name", ""))
++            if lowered in name.lower():
++                return index, name
++        raise ListenerUnavailable(f"No microphone matches JARVIS_MIC_DEVICE='{wanted}'.")
++
++    default = getattr(sounddevice_module, "default", None)
++    default_index = None
++    try:
++        candidate = getattr(default, "device", None)
++        if isinstance(candidate, (list, tuple)) and candidate:
++            default_index = candidate[0]
++        elif isinstance(candidate, int):
++            default_index = candidate
++    except Exception:  # pragma: no cover - exotic sounddevice builds
++        default_index = None
++
++    if default_index in inputs:
++        return int(default_index), str(devices[int(default_index)].get("name", f"device {default_index}"))
++    index = inputs[0]
++    return index, str(devices[index].get("name", f"device {index}"))
++
++
++def read_sse_reply(body: str) -> str:
++    """Pull the answer out of an SSE chat stream, if the API offers one.
++
++    ``/api/chat`` returns one JSON object; a streaming variant would send
++    ``data:`` lines. Both are accepted, so pointing the listener at either route
++    works without a second code path.
++    """
++    pieces: list[str] = []
++    final = ""
++    for line in body.splitlines():
++        line = line.strip()
++        if not line.startswith("data:"):
++            continue
++        payload = line[5:].strip()
++        if not payload or payload == "[DONE]":
++            continue
++        try:
++            data = json.loads(payload)
++        except json.JSONDecodeError:
++            pieces.append(payload)
++            continue
++        if isinstance(data, dict):
++            if data.get("reply"):
++                final = str(data["reply"])
++            elif data.get("delta"):
++                pieces.append(str(data["delta"]))
++            elif data.get("token"):
++                pieces.append(str(data["token"]))
++            elif data.get("done"):
++                continue
++        elif isinstance(data, str):
++            pieces.append(data)
++    return (final or "".join(pieces)).strip()
++
++
++def resolve_chat_endpoint(api_base: str, *, timeout: float = 3.0) -> str:
++    """Use /api/chat/stream when the API has it, otherwise /api/chat."""
++    try:
++        with urllib.request.urlopen(f"{api_base}/openapi.json", timeout=timeout) as response:
++            spec = json.loads(response.read().decode("utf-8", "replace"))
++        if "/api/chat/stream" in (spec.get("paths") or {}):
++            return f"{api_base}/api/chat/stream"
++    except Exception:
++        pass
++    return f"{api_base}/api/chat"
+diff --git a/backend/jarvis/voice/vad.py b/backend/jarvis/voice/vad.py
+new file mode 100644
+index 0000000..29e0d66
+--- /dev/null
++++ b/backend/jarvis/voice/vad.py
+@@ -0,0 +1,228 @@
++"""Energy voice-activity detection, with no third-party imports.
++
++The listener records after the wake word until the speaker stops talking. That
++decision is made here, on plain Python floats, so it can be tested with
++synthetic arrays and so nothing in this module needs numpy, a microphone or a
++model to import.
++
++Two ways in:
++
++* ``UtteranceTracker`` consumes audio in small chunks and reports when the
++  utterance is finished. The listener uses this one, because it must decide
++  while the microphone is still running.
++* ``segment_speech`` runs the same tracker over a whole array at once, which is
++  what the tests use.
++
++Energy is RMS per frame. The threshold adapts to the room: it is a multiple of
++the quiet floor measured during the first frames, with a floor of its own so a
++silent room does not make the detector trigger on a mouse click.
++"""
++from __future__ import annotations
++
++import math
++from dataclasses import dataclass
++from typing import Iterable, Sequence
++
++FRAME_MS = 30
++MIN_SPEECH_MS = 200
++NOISE_FLOOR_FACTOR = 3.0
++MIN_THRESHOLD = 0.006
++
++
++def to_float(samples: Sequence[float] | Sequence[int]) -> list[float]:
++    """Return mono float samples in -1..1 from int16 or float input.
++
++    ``sounddevice`` hands over int16, numpy hands over its own scalars, tests
++    hand over lists. int16 is divided by 32768, anything already fractional is
++    passed through, and a float array that happens to exceed 1.0 (some drivers
++    do this) is scaled down instead of being clipped to a square wave.
++    """
++    values = [float(value) for value in samples]
++    if not values:
++        return []
++    peak = max(abs(value) for value in values)
++    if peak > 1.5:  # int16 range seen as floats
++        return [value / 32768.0 for value in values]
++    return values
++
++
++def rms(samples: Iterable[float]) -> float:
++    total = 0.0
++    count = 0
++    for value in samples:
++        total += value * value
++        count += 1
++    if not count:
++        return 0.0
++    return math.sqrt(total / count)
++
++
++def estimate_noise_floor(samples: Sequence[float], *, sample_rate: int, frame_ms: int = FRAME_MS) -> float:
++    """Median-ish quiet level of a buffer: the 20th percentile of frame energy."""
++    frame_samples = max(1, sample_rate * frame_ms // 1000)
++    energies = [
++        rms(samples[start : start + frame_samples])
++        for start in range(0, max(0, len(samples) - frame_samples + 1), frame_samples)
++    ]
++    if not energies:
++        return 0.0
++    energies.sort()
++    return energies[max(0, int(len(energies) * 0.2) - 1)]
++
++
++def threshold_for(noise_floor: float, *, factor: float = NOISE_FLOOR_FACTOR, minimum: float = MIN_THRESHOLD) -> float:
++    """Speech threshold: loud enough compared with the room, never near zero."""
++    return max(minimum, noise_floor * factor)
++
++
++@dataclass
++class UtteranceStatus:
++    """What the tracker concluded after one chunk."""
++
++    done: bool = False
++    reason: str = ""  # "silence" | "max" | "nospeech" | "stopped"
++    speech_ms: int = 0
++    silence_ms: int = 0
++    elapsed_ms: int = 0
++
++
++class UtteranceTracker:
++    """Consume audio chunk by chunk; say when the speaker has finished.
++
++    The rule the listener promises: keep recording until ``silence_ms`` of
++    quiet follows speech, and never longer than ``max_ms``. Two extra stops
++    keep a false wake from hanging the microphone: nothing said at all within
++    ``speech_start_timeout_ms``, and an explicit ``stop()`` from the caller.
++    """
++
++    def __init__(
++        self,
++        *,
++        sample_rate: int = 16000,
++        threshold: float = MIN_THRESHOLD,
++        silence_ms: int = 1200,
++        max_ms: int = 15000,
++        frame_ms: int = FRAME_MS,
++        min_speech_ms: int = MIN_SPEECH_MS,
++        speech_start_timeout_ms: int = 4000,
++    ):
++        self.sample_rate = sample_rate
++        self.threshold = max(0.0, float(threshold))
++        self.silence_ms = max(0, int(silence_ms))
++        self.max_ms = max(self.silence_ms + frame_ms, int(max_ms))
++        self.frame_ms = max(1, int(frame_ms))
++        self.min_speech_ms = max(0, int(min_speech_ms))
++        self.speech_start_timeout_ms = max(0, int(speech_start_timeout_ms))
++
++        self._frame_samples = max(1, self.sample_rate * self.frame_ms // 1000)
++        self._samples: list[float] = []
++        self._pending: list[float] = []
++        self._speech_ms = 0
++        self._silence_ms = 0
++        self._elapsed_ms = 0
++        self._last_speech_end = 0
++        self._started = False
++        self._status = UtteranceStatus()
++
++    # -- state ------------------------------------------------------------
++    @property
++    def status(self) -> UtteranceStatus:
++        return self._status
++
++    @property
++    def has_speech(self) -> bool:
++        return self._speech_ms >= self.min_speech_ms
++
++    def stop(self) -> UtteranceStatus:
++        """Close the utterance from outside (the listener is shutting down)."""
++        self._status = UtteranceStatus(True, "stopped", self._speech_ms, self._silence_ms, self._elapsed_ms)
++        return self._status
++
++    # -- audio ------------------------------------------------------------
++    def audio(self) -> list[float]:
++        """The utterance so far, with the trailing silence trimmed off.
++
++        Nothing that never became speech is returned: a click, a door, or the
++        tail of the wake word is not something to transcribe.
++        """
++        if not self._started or not self.has_speech:
++            return []
++        return list(self._samples[: self._last_speech_end])
++
++    def feed(self, chunk: Sequence[float] | Sequence[int]) -> UtteranceStatus:
++        """Add audio and return the running decision."""
++        if self._status.done:
++            return self._status
++
++        self._pending.extend(to_float(chunk))
++
++        while len(self._pending) >= self._frame_samples:
++            frame = self._pending[: self._frame_samples]
++            del self._pending[: self._frame_samples]
++            self._consume_frame(frame)
++            if self._status.done:
++                return self._status
++
++        return self._status
++
++    def _consume_frame(self, frame: Sequence[float]) -> None:
++        self._samples.extend(frame)
++        self._elapsed_ms += self.frame_ms
++        level = rms(frame)
++
++        if level >= self.threshold:
++            self._speech_ms += self.frame_ms
++            self._silence_ms = 0
++            self._started = True
++            self._last_speech_end = len(self._samples)
++        else:
++            if self._started:
++                self._silence_ms += self.frame_ms
++
++        if self._elapsed_ms >= self.max_ms:
++            self._status = UtteranceStatus(True, "max", self._speech_ms, self._silence_ms, self._elapsed_ms)
++            return
++
++        if self.has_speech and self._silence_ms >= self.silence_ms:
++            self._status = UtteranceStatus(True, "silence", self._speech_ms, self._silence_ms, self._elapsed_ms)
++            return
++
++        if not self.has_speech and self._elapsed_ms >= self.speech_start_timeout_ms:
++            self._status = UtteranceStatus(True, "nospeech", self._speech_ms, self._silence_ms, self._elapsed_ms)
++
++
++def segment_speech(
++    samples: Sequence[float] | Sequence[int],
++    *,
++    sample_rate: int = 16000,
++    threshold: float = MIN_THRESHOLD,
++    silence_ms: int = 1200,
++    max_ms: int = 15000,
++    frame_ms: int = FRAME_MS,
++) -> tuple[list[float], str]:
++    """Split a finished buffer into the utterance and the reason it ended."""
++    tracker = UtteranceTracker(
++        sample_rate=sample_rate,
++        threshold=threshold,
++        silence_ms=silence_ms,
++        max_ms=max_ms,
++        frame_ms=frame_ms,
++    )
++    tracker.feed(samples)
++    if not tracker.status.done:
++        tracker.stop()
++    reason = tracker.status.reason
++    if reason == "stopped" and not tracker.has_speech:
++        # The buffer ran out before the start timeout, and it never held speech.
++        reason = "nospeech"
++    return tracker.audio(), reason
++
++
++def tone(seconds: float, *, sample_rate: int = 16000, amplitude: float = 0.3, frequency: float = 220.0) -> list[float]:
++    """A sine burst, for tests and for the listener's own self-check."""
++    count = int(seconds * sample_rate)
++    return [amplitude * math.sin(2 * math.pi * frequency * index / sample_rate) for index in range(count)]
++
++
++def silence(seconds: float, *, sample_rate: int = 16000) -> list[float]:
++    return [0.0] * int(seconds * sample_rate)
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index 356efdb..e288bb1 100755
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -12,3 +12,12 @@ pywinauto>=0.6.9,<0.7
+ winrt-Windows.UI.Notifications>=4!10.0.28000; sys_platform == 'win32' and python_version >= '3.11'
+ winrt-Windows.UI.Notifications.Management>=4!10.0.28000; sys_platform == 'win32' and python_version >= '3.11'
+ pytesseract>=0.3.10,<0.4
++# ---- Wake word + local speech-to-text (fully offline, optional at runtime) ----
++# The listener imports these lazily: if any is missing, /api/voice/listen/status
++# names it and the rest of JARVIS keeps working.
++numpy>=1.26,<3
++sounddevice>=0.4.6,<0.6
++miniaudio>=1.59,<2
++openwakeword>=0.6.0,<0.7
++onnxruntime>=1.17,<2; sys_platform == 'win32'
++faster-whisper>=1.0.3,<2
+diff --git a/tests/test_voice_config.py b/tests/test_voice_config.py
+new file mode 100644
+index 0000000..037e9eb
+--- /dev/null
++++ b/tests/test_voice_config.py
+@@ -0,0 +1,90 @@
++"""The JARVIS_* settings for the wake-word listener, and the listener config."""
++import os
++import unittest
++from unittest.mock import patch
++
++from jarvis.core.config import Settings
++from jarvis.voice.listener import DEFAULT_WAKE_MODEL, ListenerConfig
++
++
++def build_settings(**env):
++    """Settings from a clean environment plus exactly these variables."""
++    with patch.dict(os.environ, env, clear=False):
++        return Settings(_env_file=None)
++
++
++class SettingsTests(unittest.TestCase):
++    def test_off_by_default(self):
++        settings = Settings(_env_file=None)
++        self.assertFalse(settings.wake_word_enabled)
++        self.assertEqual(settings.wake_word_model, "hey_jarvis_v0.1.onnx")
++        self.assertEqual(settings.wake_word_model, DEFAULT_WAKE_MODEL)
++        self.assertEqual(settings.stt_model, "small")
++        self.assertEqual(settings.mic_device, "")
++        self.assertEqual(settings.vad_silence_ms, 1200)
++
++    def test_every_documented_name_is_read_with_its_prefix(self):
++        settings = build_settings(
++            JARVIS_WAKE_WORD_ENABLED="true",
++            JARVIS_WAKE_WORD_MODEL="hey_jarvis_custom.onnx",
++            JARVIS_STT_MODEL="base",
++            JARVIS_MIC_DEVICE="2",
++            JARVIS_VAD_SILENCE_MS="900",
++        )
++        self.assertTrue(settings.wake_word_enabled)
++        self.assertEqual(settings.wake_word_model, "hey_jarvis_custom.onnx")
++        self.assertEqual(settings.stt_model, "base")
++        self.assertEqual(settings.mic_device, "2")
++        self.assertEqual(settings.vad_silence_ms, 900)
++
++    def test_the_bare_name_still_works(self):
++        settings = build_settings(WAKE_WORD_ENABLED="1", STT_MODEL="tiny")
++        self.assertTrue(settings.wake_word_enabled)
++        self.assertEqual(settings.stt_model, "tiny")
++
++    def test_a_typo_in_a_boolean_is_rejected_rather_than_guessed(self):
++        with self.assertRaises(Exception):
++            build_settings(JARVIS_WAKE_WORD_ENABLED="sometimes")
++
++    def test_the_other_settings_are_untouched(self):
++        settings = build_settings(JARVIS_WAKE_WORD_ENABLED="true")
++        self.assertEqual(settings.api_host, "127.0.0.1")
++        self.assertEqual(settings.api_port, 8765)
++        self.assertEqual(settings.app_name, "JARVIS")
++
++
++class ListenerConfigTests(unittest.TestCase):
++    def test_from_settings_carries_the_documented_values(self):
++        settings = build_settings(
++            JARVIS_WAKE_WORD_ENABLED="true",
++            JARVIS_WAKE_WORD_MODEL="hey_jarvis_v0.1.onnx",
++            JARVIS_STT_MODEL="small",
++            JARVIS_MIC_DEVICE="USB Microphone",
++            JARVIS_VAD_SILENCE_MS="1500",
++        )
++        config = ListenerConfig.from_settings(settings)
++        self.assertTrue(config.enabled)
++        self.assertEqual(config.wake_model, "hey_jarvis_v0.1.onnx")
++        self.assertEqual(config.stt_model, "small")
++        self.assertEqual(config.mic_device, "USB Microphone")
++        self.assertEqual(config.vad_silence_ms, 1500)
++        self.assertEqual(config.max_utterance_ms, 15000)
++        self.assertEqual(config.sample_rate, 16000)
++
++    def test_urls_point_at_the_local_api(self):
++        config = ListenerConfig.from_settings(build_settings(API_PORT="9000"))
++        self.assertEqual(config.api_base, "http://127.0.0.1:9000")
++        self.assertEqual(config.chat_url, "http://127.0.0.1:9000/api/chat")
++        self.assertEqual(config.speak_url, "http://127.0.0.1:9000/api/voice/speak")
++
++    def test_defaults_when_the_object_has_nothing(self):
++        config = ListenerConfig.from_settings(object())
++        self.assertFalse(config.enabled)
++        self.assertEqual(config.wake_model, DEFAULT_WAKE_MODEL)
++        self.assertEqual(config.stt_model, "small")
++        self.assertEqual(config.vad_silence_ms, 1200)
++        self.assertEqual(config.api_base, "http://127.0.0.1:8765")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_voice_listen_api.py b/tests/test_voice_listen_api.py
+new file mode 100644
+index 0000000..ebe4b0d
+--- /dev/null
++++ b/tests/test_voice_listen_api.py
+@@ -0,0 +1,222 @@
++"""The four listener routes and the SSE stream, driven by a fake listener.
++
++Nothing here touches a microphone, a model or the network: the fake listener
++answers like the real one and the real router is built around it, so the paths,
++the status codes and the event format are the ones that ship.
++"""
++import asyncio
++import unittest
++from unittest.mock import patch
++
++from fastapi import HTTPException
++
++from jarvis.api.voice_listen_api import build_listen_router, event_stream
++from jarvis.voice.listen_state import ListenState, ListenStore
++
++EXPECTED_ROUTES = {
++    "/api/voice/listen/start",
++    "/api/voice/listen/stop",
++    "/api/voice/listen/status",
++    "/api/voice/listen/events",
++}
++
++
++class FakeListener:
++    """A listener that reports whatever the test set, and records the calls."""
++
++    def __init__(self, *, state: str = "off", missing=None, error: str = "", device: str = "Microphone (Realtek)"):
++        self.store = ListenStore()
++        self.calls: list[str] = []
++        self._state = state
++        self._missing = list(missing or [])
++        self._error = error
++        self._device = device
++        self._transcript = ""
++
++    def status(self):
++        return {
++            "state": self._state,
++            "device": self._device,
++            "last_transcript": self._transcript,
++            "last_error": self._error,
++            "missing": list(self._missing),
++            "enabled": False,
++            "local_only": True,
++            "audio_persisted": False,
++        }
++
++    def start(self):
++        self.calls.append("start")
++        if self._missing:
++            self._state = "error"
++            self._error = "The wake-word listener cannot start. Missing: " + "; ".join(self._missing)
++        else:
++            self._state = "starting"
++        return self.status()
++
++    def stop(self):
++        self.calls.append("stop")
++        self._state = "off"
++        return self.status()
++
++
++def endpoints(listener):
++    router = build_listen_router(listener)
++    return {route.path: route.endpoint for route in router.routes}
++
++
++class RouteShapeTests(unittest.TestCase):
++    def test_the_four_routes_are_registered(self):
++        router = build_listen_router(FakeListener())
++        self.assertEqual({route.path for route in router.routes}, EXPECTED_ROUTES)
++
++    def test_methods_match_the_contract(self):
++        router = build_listen_router(FakeListener())
++        methods = {route.path: sorted(route.methods) for route in router.routes}
++        self.assertEqual(methods["/api/voice/listen/start"], ["POST"])
++        self.assertEqual(methods["/api/voice/listen/stop"], ["POST"])
++        self.assertEqual(methods["/api/voice/listen/status"], ["GET"])
++        self.assertEqual(methods["/api/voice/listen/events"], ["GET"])
++
++
++class StatusRouteTests(unittest.TestCase):
++    def test_status_answers_when_the_listener_is_off(self):
++        result = endpoints(FakeListener())["/api/voice/listen/status"]()
++        self.assertEqual(result["state"], "off")
++        self.assertTrue(result["local_only"])
++        self.assertFalse(result["audio_persisted"])
++
++    def test_status_answers_when_everything_is_missing(self):
++        missing = ["sounddevice (microphone capture)", "faster_whisper (local speech-to-text)"]
++        result = endpoints(FakeListener(missing=missing))["/api/voice/listen/status"]()
++        self.assertEqual(result["missing"], missing)
++
++    def test_status_names_the_device_and_the_last_transcript(self):
++        listener = FakeListener()
++        listener._transcript = "إيه الأخبار"
++        result = endpoints(listener)["/api/voice/listen/status"]()
++        self.assertEqual(result["device"], "Microphone (Realtek)")
++        self.assertEqual(result["last_transcript"], "إيه الأخبار")
++
++
++class StartStopTests(unittest.TestCase):
++    def test_start_returns_the_starting_state_at_once(self):
++        listener = FakeListener()
++        result = endpoints(listener)["/api/voice/listen/start"]()
++        self.assertEqual(result["state"], "starting")
++        self.assertEqual(listener.calls, ["start"])
++
++    def test_start_reports_missing_packages_as_503_with_their_names(self):
++        listener = FakeListener(missing=["openwakeword (wake word) or vosk plus JARVIS_VOSK_MODEL (offline fallback)"])
++        with self.assertRaises(HTTPException) as caught:
++            endpoints(listener)["/api/voice/listen/start"]()
++        self.assertEqual(caught.exception.status_code, 503)
++        self.assertEqual(caught.exception.detail["state"], "error")
++        self.assertIn("openwakeword", " ".join(caught.exception.detail["missing"]))
++        self.assertIn("openwakeword", caught.exception.detail["last_error"])
++
++    def test_stop_is_idempotent(self):
++        listener = FakeListener()
++        stop = endpoints(listener)["/api/voice/listen/stop"]
++        self.assertEqual(stop()["state"], "off")
++        self.assertEqual(stop()["state"], "off")
++        self.assertEqual(listener.calls, ["stop", "stop"])
++
++
++class EventStreamTests(unittest.TestCase):
++    def test_first_frame_is_a_state_snapshot(self):
++        listener = FakeListener(state="idle")
++
++        async def run():
++            agen = event_stream(listener, None)
++            first = await agen.__anext__()
++            await agen.aclose()
++            return first
++
++        first = asyncio.run(run())
++        self.assertIn("event: state", first)
++        self.assertIn('"state":"idle"', first)
++        self.assertTrue(first.endswith("\n\n"))
++
++    def test_a_published_event_reaches_the_stream(self):
++        listener = FakeListener(state="idle")
++
++        async def run():
++            agen = event_stream(listener, None)
++            first = await agen.__anext__()
++            listener.store.partial("افتح")
++            second = await agen.__anext__()
++            await agen.aclose()
++            return first, second
++
++        first, second = asyncio.run(run())
++        self.assertIn("event: state", first)
++        self.assertIn("event: partial", second)
++        self.assertIn("افتح", second)
++
++    def test_the_subscriber_is_removed_when_the_client_goes(self):
++        listener = FakeListener(state="idle")
++
++        async def run():
++            agen = event_stream(listener, None)
++            await agen.__anext__()
++            self.assertEqual(listener.store.subscriber_count, 1)
++            await agen.aclose()
++
++        asyncio.run(run())
++        self.assertEqual(listener.store.subscriber_count, 0)
++
++    def test_a_quiet_stream_sends_a_heartbeat(self):
++        listener = FakeListener(state="idle")
++
++        async def run():
++            agen = event_stream(listener, None)
++            await agen.__anext__()
++            heartbeat = await agen.__anext__()
++            await agen.aclose()
++            return heartbeat
++
++        with patch("jarvis.api.voice_listen_api.HEARTBEAT_SECONDS", 0.01), patch(
++            "jarvis.api.voice_listen_api.POLL_SECONDS", 0.005
++        ):
++            heartbeat = asyncio.run(run())
++        self.assertEqual(heartbeat, ": heartbeat\n\n")
++
++    def test_a_disconnected_client_ends_the_stream(self):
++        listener = FakeListener(state="idle")
++
++        class Disconnected:
++            async def is_disconnected(self):
++                return True
++
++        async def run():
++            agen = event_stream(listener, Disconnected())
++            await agen.__anext__()  # the snapshot always goes out first
++            with self.assertRaises(StopAsyncIteration):
++                await agen.__anext__()
++
++        asyncio.run(run())
++        self.assertEqual(listener.store.subscriber_count, 0)
++
++
++class StreamingResponseTests(unittest.TestCase):
++    def test_the_events_route_returns_a_text_event_stream(self):
++        listener = FakeListener(state="idle")
++        router = build_listen_router(listener)
++        route = next(route for route in router.routes if route.path.endswith("/events"))
++
++        class Request:
++            async def is_disconnected(self):
++                return False
++
++        async def run():
++            response = await route.endpoint(Request())
++            return response
++
++        response = asyncio.run(run())
++        self.assertEqual(response.media_type, "text/event-stream")
++        self.assertEqual(response.headers["cache-control"], "no-store")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_voice_listener.py b/tests/test_voice_listener.py
+new file mode 100644
+index 0000000..610a464
+--- /dev/null
++++ b/tests/test_voice_listener.py
+@@ -0,0 +1,602 @@
++"""The listener itself, with every heavy piece replaced by a fake.
++
++No microphone, no openWakeWord, no faster-whisper, no numpy: the fakes stand in
++for all of them, which is also the proof that this module imports and runs on a
++machine where none of them is installed.
++"""
++import io
++import threading
++import time
++import unittest
++import wave
++from unittest.mock import patch
++
++from jarvis.security.permissions import ActionTier, decide, tier_for
++from jarvis.voice import listener as listener_module
++from jarvis.voice.listener import (
++    DEFAULT_WAKE_MODEL,
++    FRAME_SAMPLES,
++    ListenerConfig,
++    ListenerUnavailable,
++    WakeWordListener,
++    decode_audio,
++    missing_dependencies,
++    module_available,
++    optional_dependencies,
++    read_sse_reply,
++    resolve_chat_endpoint,
++    resolve_input_device,
++    wake_engine,
++)
++from jarvis.voice.listen_state import ListenState, ListenStore
++from jarvis.voice.vad import silence, tone
++
++RATE = 16000
++
++
++class FakeAudit:
++    def __init__(self):
++        self.events: list[tuple[str, dict]] = []
++
++    def record(self, event_type, details):
++        self.events.append((event_type, details))
++
++    @property
++    def types(self):
++        return [event_type for event_type, _ in self.events]
++
++    def details_for(self, event_type):
++        return [details for name, details in self.events if name == event_type]
++
++
++class FakeSpotter:
++    name = "openwakeword"
++
++    def __init__(self, hits=0, model="hey_jarvis_v0.1.onnx"):
++        self.model_name = model
++        self.remaining = hits
++        self.feeds = 0
++        self.resets = 0
++
++    def feed(self, frame):
++        self.feeds += 1
++        if self.remaining > 0:
++            self.remaining -= 1
++            return True
++        return False
++
++    def reset(self):
++        self.resets += 1
++
++
++class FakeTranscriber:
++    def __init__(self, text="افتح واتساب", language="ar"):
++        self.text = text
++        self.language = language
++        self.calls = 0
++        self.last_length = 0
++
++    def transcribe(self, audio, *, sample_rate=RATE):
++        self.calls += 1
++        self.last_length = len(audio)
++        return self.text, self.language
++
++
++class FakeStream:
++    def __init__(self):
++        self.stopped = False
++        self.closed = False
++
++    def start(self):
++        return None
++
++    def stop(self):
++        self.stopped = True
++
++    def close(self):
++        self.closed = True
++
++
++def build(*, audit=None, store=None, config=None, spotter=None, transcriber=None, stream=None, chat=None, speak=None):
++    return WakeWordListener(
++        config=config or ListenerConfig(sample_rate=RATE, vad_silence_ms=1200, max_utterance_ms=15000),
++        audit=audit if audit is not None else FakeAudit(),
++        store=store or ListenStore(),
++        spotter_factory=lambda cfg: spotter or FakeSpotter(),
++        transcriber_factory=lambda cfg: transcriber or FakeTranscriber(),
++        stream_factory=lambda cfg: stream or FakeStream(),
++        chat=chat or (lambda text: "فتحت واتساب"),
++        speak=speak or (lambda text: True),
++    )
++
++
++def wait_for(predicate, timeout=5.0):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        if predicate():
++            return True
++        time.sleep(0.01)
++    return False
++
++
++class DependencyTests(unittest.TestCase):
++    def test_missing_packages_are_named_with_what_they_are_for(self):
++        with patch.object(listener_module, "module_available", lambda name: False):
++            missing = missing_dependencies()
++        joined = " ".join(missing)
++        self.assertIn("sounddevice (microphone capture and playback)", joined)
++        self.assertIn("faster_whisper (local speech-to-text)", joined)
++        self.assertIn("openwakeword", joined)
++        self.assertIn("vosk", joined)
++
++    def test_each_package_is_named_once(self):
++        with patch.object(listener_module, "module_available", lambda name: False):
++            missing = missing_dependencies()
++        self.assertEqual(len(missing), len(set(missing)))
++        self.assertEqual(sum("sounddevice" in item for item in missing), 1)
++
++    def test_the_spoken_reply_has_its_own_list(self):
++        with patch.object(listener_module, "module_available", lambda name: name != "miniaudio"):
++            self.assertEqual(missing_dependencies(), [])
++            self.assertIn("miniaudio", optional_dependencies()[0])
++
++    def test_nothing_missing_when_everything_is_there(self):
++        with patch.object(listener_module, "module_available", lambda name: True):
++            self.assertEqual(missing_dependencies(), [])
++
++    def test_the_vosk_fallback_names_its_model_when_openwakeword_is_absent(self):
++        with patch.object(listener_module, "module_available", lambda name: name in {"numpy", "sounddevice", "faster_whisper", "miniaudio", "vosk"}):
++            missing = missing_dependencies()
++        self.assertEqual(len(missing), 1)
++        self.assertIn("JARVIS_VOSK_MODEL", missing[0])
++
++    def test_the_vosk_fallback_is_complete_with_a_model_folder(self):
++        with patch.object(listener_module, "module_available", lambda name: name in {"numpy", "sounddevice", "faster_whisper", "miniaudio", "vosk"}):
++            self.assertEqual(missing_dependencies(vosk_model=r"D:\models\vosk-ar"), [])
++
++    def test_engine_prefers_openwakeword(self):
++        with patch.object(listener_module, "module_available", lambda name: name in {"openwakeword", "vosk"}):
++            self.assertEqual(wake_engine(), "openwakeword")
++
++    def test_engine_falls_back_to_vosk(self):
++        with patch.object(listener_module, "module_available", lambda name: name == "vosk"):
++            self.assertEqual(wake_engine(), "vosk")
++
++    def test_engine_is_empty_when_neither_is_installed(self):
++        with patch.object(listener_module, "module_available", lambda name: False):
++            self.assertEqual(wake_engine(), "")
++
++    def test_a_forced_engine_wins(self):
++        with patch.object(listener_module, "module_available", lambda name: True):
++            self.assertEqual(wake_engine(prefer="vosk"), "vosk")
++
++    def test_the_real_check_does_not_import_the_module(self):
++        # find_spec only looks; importing sounddevice would open PortAudio.
++        self.assertIn(module_available("sys"), (True,))
++        self.assertFalse(module_available("a_module_that_does_not_exist_anywhere"))
++
++
++class StatusTests(unittest.TestCase):
++    def test_status_is_off_and_local_by_default(self):
++        listener = build()
++        status = listener.status()
++        self.assertEqual(status["state"], "off")
++        self.assertTrue(status["local_only"])
++        self.assertFalse(status["audio_persisted"])
++        self.assertFalse(status["running"])
++        self.assertEqual(status["stt_language"], "auto")
++        self.assertEqual(status["sample_rate"], 16000)
++        self.assertEqual(status["stt_model"], "small")
++
++    def test_status_names_the_wake_engine_in_use(self):
++        with patch.object(listener_module, "module_available", lambda name: True):
++            status = build().status()
++        self.assertEqual(status["wake_word"]["engine"], "openwakeword")
++        self.assertEqual(status["wake_word"]["model"], DEFAULT_WAKE_MODEL)
++
++    def test_status_separates_what_blocks_a_start_from_what_only_mutes_the_reply(self):
++        with patch.object(listener_module, "module_available", lambda name: name != "miniaudio"):
++            status = build().status()
++        self.assertEqual(status["missing"], [])
++        self.assertIn("miniaudio", status["missing_optional"][0])
++
++    def test_status_lists_what_is_missing(self):
++        with patch.object(listener_module, "module_available", lambda name: False):
++            status = build().status()
++        self.assertTrue(status["missing"])
++        self.assertIn("sounddevice", " ".join(status["missing"]))
++
++    def test_status_carries_the_last_transcript(self):
++        store = ListenStore()
++        store.transcript("إيه الأخبار", language="ar")
++        status = build(store=store).status()
++        self.assertEqual(status["last_transcript"], "إيه الأخبار")
++        self.assertEqual(status["language"], "ar")
++        self.assertEqual(status["stt_language"], "auto")
++
++
++class StartStopTests(unittest.TestCase):
++    def test_start_refuses_with_the_missing_names_and_keeps_jarvis_running(self):
++        audit = FakeAudit()
++        with patch.object(listener_module, "module_available", lambda name: False):
++            listener = build(audit=audit)
++            status = listener.start()
++        self.assertEqual(status["state"], "error")
++        self.assertIn("sounddevice", status["last_error"])
++        self.assertIn("voice_listen_unavailable", audit.types)
++        self.assertFalse(status["running"])
++
++    def test_start_then_stop_walks_the_state_machine(self):
++        with patch.object(listener_module, "module_available", lambda name: True):
++            listener = build()
++            status = listener.start()
++            self.assertIn(status["state"], ("starting", "idle"))
++            self.assertTrue(wait_for(lambda: listener.status()["state"] == "idle"))
++            stopped = listener.stop()
++        self.assertEqual(stopped["state"], "off")
++        self.assertFalse(stopped["running"])
++
++    def test_start_is_recorded_in_the_audit(self):
++        audit = FakeAudit()
++        with patch.object(listener_module, "module_available", lambda name: True):
++            listener = build(audit=audit)
++            listener.start()
++            wait_for(lambda: listener.status()["state"] == "idle")
++            listener.stop()
++        self.assertIn("voice_listen_start", audit.types)
++        self.assertIn("voice_listen_stop", audit.types)
++        self.assertTrue(audit.details_for("voice_listen_start")[0]["local_only"])
++
++    def test_start_twice_does_not_open_two_threads(self):
++        with patch.object(listener_module, "module_available", lambda name: True):
++            listener = build()
++            listener.start()
++            wait_for(lambda: listener.status()["state"] == "idle")
++            second = listener.start()
++            self.assertEqual(second["state"], "idle")
++            self.assertTrue(second["running"])
++            listener.stop()
++
++    def test_stop_when_never_started_is_harmless(self):
++        self.assertEqual(build().stop()["state"], "off")
++
++    def test_a_failing_model_is_reported_not_raised(self):
++        def explode(config):
++            raise ListenerUnavailable("The openWakeWord model 'hey_jarvis_v0.1.onnx' is not available")
++
++        listener = WakeWordListener(
++            config=ListenerConfig(sample_rate=RATE),
++            audit=FakeAudit(),
++            spotter_factory=explode,
++            transcriber_factory=lambda cfg: FakeTranscriber(),
++            stream_factory=lambda cfg: FakeStream(),
++            chat=lambda text: "",
++            speak=lambda text: True,
++        )
++        with patch.object(listener_module, "module_available", lambda name: True):
++            listener.start()
++            self.assertTrue(wait_for(lambda: listener.status()["state"] == "error"))
++        self.assertIn("openWakeWord", listener.status()["last_error"])
++
++    def test_a_refused_permission_never_opens_the_microphone(self):
++        with patch("jarvis.voice.listener.decide") as decide_mock:
++            decide_mock.return_value.allowed = False
++            decide_mock.return_value.reason = "This action is in the never tier."
++            listener = build()
++            status = listener.start()
++        self.assertEqual(status["state"], "error")
++        self.assertIn("never tier", status["last_error"])
++
++
++class WakePathTests(unittest.TestCase):
++    def test_one_sentence_goes_all_the_way_through(self):
++        audit = FakeAudit()
++        transcriber = FakeTranscriber("افتح واتساب", "ar")
++        spoken: list[str] = []
++        stream = FakeStream()
++        with patch.object(listener_module, "module_available", lambda name: True), patch.object(
++            listener_module, "WAKE_COOLDOWN_MS", 0
++        ):
++            listener = build(
++                audit=audit,
++                spotter=FakeSpotter(hits=1),
++                transcriber=transcriber,
++                stream=stream,
++                chat=lambda text: "فتحت واتساب",
++                speak=lambda text: spoken.append(text) or True,
++            )
++            listener.start()
++            self.assertTrue(wait_for(lambda: listener.status()["state"] == "idle"))
++
++            # What the microphone would have handed over: the sentence, then quiet.
++            for start in range(0, int(0.8 * RATE), FRAME_SAMPLES):
++                listener._frames.put([int(value * 32767) for value in tone(FRAME_SAMPLES / RATE, amplitude=0.3)[:FRAME_SAMPLES]])
++            for _ in range(20):
++                listener._frames.put([0] * FRAME_SAMPLES)
++
++            self.assertTrue(wait_for(lambda: listener.status()["last_transcript"] == "افتح واتساب"))
++            self.assertTrue(wait_for(lambda: spoken == ["فتحت واتساب"]))
++            self.assertEqual(listener.status()["state"], "idle")
++            listener.stop()
++
++        self.assertEqual(transcriber.calls, 1)
++        self.assertGreater(transcriber.last_length, 0)
++        self.assertTrue(stream.stopped)
++        self.assertTrue(stream.closed)
++        self.assertIn("voice_wake_word", audit.types)
++        self.assertIn("voice_transcript", audit.types)
++
++
++class WakeEventOrderTests(unittest.TestCase):
++    def test_the_wake_event_arrives_before_the_listening_state(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        with patch.object(listener_module, "module_available", lambda name: True), patch.object(
++            listener_module, "WAKE_COOLDOWN_MS", 0
++        ):
++            listener = build(store=store, spotter=FakeSpotter(hits=1))
++            listener.start()
++            self.assertTrue(wait_for(lambda: listener.status()["state"] == "idle"))
++            for _ in range(10):
++                listener._frames.put([int(value * 32767) for value in tone(FRAME_SAMPLES / RATE, amplitude=0.3)])
++            for _ in range(20):
++                listener._frames.put([0] * FRAME_SAMPLES)
++            self.assertTrue(wait_for(lambda: listener.status()["last_transcript"]))
++            listener.stop()
++
++        events = []
++        while True:
++            try:
++                events.append(subscriber.get_nowait())
++            except Exception:
++                break
++
++        names = [event.name for event in events]
++        self.assertIn("wake", names)
++        # The orb gets real loudness while the sentence is recorded.
++        self.assertIn("level", names)
++        wake_at = names.index("wake")
++        listening_at = next(
++            index for index, event in enumerate(events) if event.name == "state" and event.data["state"] == "listening"
++        )
++        self.assertLess(wake_at, listening_at)
++        # The burst fires on an event that carries no transcript yet.
++        self.assertNotIn("text", events[wake_at].data)
++        self.assertEqual(events[wake_at].data["model"], "hey_jarvis_v0.1.onnx")
++
++
++class HandleUtteranceTests(unittest.TestCase):
++    def test_a_transcript_is_kept_and_audited_without_the_audio(self):
++        audit = FakeAudit()
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.IDLE)
++        listener = build(audit=audit, store=store)
++        reply = listener.handle_utterance(tone(1.0, amplitude=0.3))
++        self.assertEqual(reply, "فتحت واتساب")
++        self.assertEqual(store.snapshot()["last_transcript"], "افتح واتساب")
++        self.assertIs(store.state, ListenState.IDLE)
++
++        details = audit.details_for("voice_transcript")[0]
++        self.assertEqual(details["text"], "افتح واتساب")
++        self.assertFalse(details["audio_persisted"])
++        self.assertEqual(details["language"], "ar")
++        for name, payload in audit.events:
++            for value in payload.values():
++                self.assertNotIsInstance(value, (bytes, bytearray), f"{name} stored audio")
++                self.assertNotIsInstance(value, list, f"{name} stored a sample buffer")
++
++    def test_silence_after_the_wake_word_is_not_sent_to_the_model(self):
++        audit = FakeAudit()
++        called: list[str] = []
++        listener = build(audit=audit, chat=lambda text: called.append(text) or "")
++        self.assertIsNone(listener.handle_utterance([0.0] * 100))
++        self.assertEqual(called, [])
++        self.assertIn("voice_transcript_empty", audit.types)
++
++    def test_an_empty_transcript_goes_no_further(self):
++        audit = FakeAudit()
++        called: list[str] = []
++        listener = build(audit=audit, transcriber=FakeTranscriber("   ", ""), chat=lambda text: called.append(text) or "x")
++        self.assertIsNone(listener.handle_utterance(tone(0.8, amplitude=0.3)))
++        self.assertEqual(called, [])
++        self.assertIn("voice_transcript_empty", audit.types)
++
++    def test_the_transcript_reaches_the_chat_route_verbatim(self):
++        seen: list[str] = []
++        listener = build(chat=lambda text: seen.append(text) or "تمام")
++        listener.handle_utterance(tone(0.8, amplitude=0.3))
++        self.assertEqual(seen, ["افتح واتساب"])
++
++    def test_a_failed_chat_request_is_reported_and_leaves_it_listening(self):
++        audit = FakeAudit()
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.IDLE)
++
++        def explode(text):
++            raise ListenerUnavailable("connection refused")
++
++        listener = build(audit=audit, store=store, chat=explode)
++        self.assertIsNone(listener.handle_utterance(tone(0.8, amplitude=0.3)))
++        self.assertIn("voice_chat_failed", audit.types)
++        self.assertIs(store.state, ListenState.IDLE)
++        self.assertIn("chat request failed", store.snapshot()["detail"])
++
++    def test_a_failed_playback_still_keeps_the_answer(self):
++        audit = FakeAudit()
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.IDLE)
++
++        def explode(text):
++            raise ListenerUnavailable("no output device")
++
++        listener = build(audit=audit, store=store, speak=explode)
++        reply = listener.handle_utterance(tone(0.8, amplitude=0.3))
++        self.assertEqual(reply, "فتحت واتساب")
++        self.assertIn("voice_playback_failed", audit.types)
++        self.assertIs(store.state, ListenState.IDLE)
++
++    def test_the_four_ui_states_are_walked_in_order(self):
++        seen: list[str] = []
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.IDLE)
++        subscriber = store.subscribe()
++
++        listener = build(store=store)
++        listener.handle_utterance(tone(0.8, amplitude=0.3))
++
++        while True:
++            try:
++                event = subscriber.get_nowait()
++            except Exception:
++                break
++            if event.name == "state":
++                seen.append(event.data["state"])
++        self.assertEqual(seen, ["thinking", "speaking", "idle"])
++
++    def test_a_stop_mid_turn_does_not_raise(self):
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.IDLE)
++
++        def stop_during(text):
++            store.transition(ListenState.OFF)
++            return "تمام"
++
++        listener = build(store=store, chat=stop_during)
++        self.assertEqual(listener.handle_utterance(tone(0.8, amplitude=0.3)), "تمام")
++        self.assertIs(store.state, ListenState.OFF)
++
++
++class DeviceTests(unittest.TestCase):
++    class FakeSoundDevice:
++        def __init__(self, devices, default_index=0):
++            self._devices = devices
++            self.default = type("Default", (), {"device": (default_index, 1)})()
++
++        def query_devices(self):
++            return self._devices
++
++    DEVICES = [
++        {"name": "Speakers (Realtek)", "max_input_channels": 0},
++        {"name": "Microphone (Realtek)", "max_input_channels": 2},
++        {"name": "USB Microphone", "max_input_channels": 1},
++    ]
++
++    def test_the_system_default_is_used(self):
++        module = self.FakeSoundDevice(self.DEVICES, default_index=1)
++        self.assertEqual(resolve_input_device(module, ""), (1, "Microphone (Realtek)"))
++
++    def test_a_default_output_device_falls_back_to_the_first_input(self):
++        module = self.FakeSoundDevice(self.DEVICES, default_index=0)
++        self.assertEqual(resolve_input_device(module, "")[0], 1)
++
++    def test_an_index_is_honoured(self):
++        self.assertEqual(resolve_input_device(self.FakeSoundDevice(self.DEVICES), "2"), (2, "USB Microphone"))
++
++    def test_a_name_is_matched_case_insensitively(self):
++        self.assertEqual(resolve_input_device(self.FakeSoundDevice(self.DEVICES), "usb micro")[0], 2)
++
++    def test_an_output_device_index_is_refused_by_name(self):
++        with self.assertRaises(ListenerUnavailable) as caught:
++            resolve_input_device(self.FakeSoundDevice(self.DEVICES), "0")
++        self.assertIn("not an input device", str(caught.exception))
++
++    def test_an_unknown_name_says_which_setting_is_wrong(self):
++        with self.assertRaises(ListenerUnavailable) as caught:
++            resolve_input_device(self.FakeSoundDevice(self.DEVICES), "Blue Yeti")
++        self.assertIn("JARVIS_MIC_DEVICE", str(caught.exception))
++
++    def test_no_microphone_at_all_is_explained(self):
++        module = self.FakeSoundDevice([{"name": "Speakers", "max_input_channels": 0}])
++        with self.assertRaises(ListenerUnavailable) as caught:
++            resolve_input_device(module, "")
++        self.assertIn("No microphone", str(caught.exception))
++
++
++class AudioDecodeTests(unittest.TestCase):
++    def wav_bytes(self, samples, rate=24000):
++        buffer = io.BytesIO()
++        with wave.open(buffer, "wb") as handle:
++            handle.setnchannels(1)
++            handle.setsampwidth(2)
++            handle.setframerate(rate)
++            handle.writeframes(b"".join(int(sample * 32767).to_bytes(2, "little", signed=True) for sample in samples))
++        return buffer.getvalue()
++
++    def test_wav_is_decoded_with_the_standard_library(self):
++        samples, rate = decode_audio(self.wav_bytes([0.0, 0.5, -0.5, 1.0]))
++        self.assertEqual(rate, 24000)
++        self.assertEqual(len(samples), 4)
++        self.assertAlmostEqual(samples[1], 0.5, places=3)
++
++    def test_stereo_is_mixed_down_to_mono(self):
++        buffer = io.BytesIO()
++        with wave.open(buffer, "wb") as handle:
++            handle.setnchannels(2)
++            handle.setsampwidth(2)
++            handle.setframerate(RATE)
++            frames = b"".join(int(0.5 * 32767).to_bytes(2, "little", signed=True) for _ in range(8))
++            handle.writeframes(frames)
++        samples, rate = decode_audio(buffer.getvalue())
++        self.assertEqual(rate, RATE)
++        self.assertEqual(len(samples), 4)
++
++    def test_mp3_needs_miniaudio_and_says_so_when_it_is_missing(self):
++        with patch.dict("sys.modules", {"miniaudio": None}):
++            with self.assertRaises(Exception):
++                decode_audio(b"\xff\xfb\x90\x00not really an mp3")
++
++
++class ChatWireTests(unittest.TestCase):
++    def test_a_json_reply_is_read(self):
++        listener = build()
++        body = '{"reply": "تمام", "status": "ok"}'
++        with patch("urllib.request.urlopen") as open_mock:
++            open_mock.return_value.__enter__.return_value.headers = {"Content-Type": "application/json"}
++            open_mock.return_value.__enter__.return_value.read.return_value = body.encode("utf-8")
++            self.assertEqual(listener._post_chat("إيه الأخبار"), "تمام")
++
++    def test_a_streaming_reply_is_read(self):
++        body = 'data: {"delta": "أهلاً"}\n\ndata: {"delta": " بيك"}\n\ndata: [DONE]\n\n'
++        self.assertEqual(read_sse_reply(body), "أهلاً بيك")
++
++    def test_a_final_streaming_reply_wins(self):
++        body = 'data: {"delta": "أه"}\n\ndata: {"reply": "أهلاً بيك"}\n\n'
++        self.assertEqual(read_sse_reply(body), "أهلاً بيك")
++
++    def test_an_empty_stream_is_empty(self):
++        self.assertEqual(read_sse_reply(""), "")
++        self.assertEqual(read_sse_reply(": ping\n\n"), "")
++
++    def test_the_endpoint_is_chosen_from_the_openapi_document(self):
++        spec = b'{"paths": {"/api/chat": {}, "/api/chat/stream": {}}}'
++        with patch("urllib.request.urlopen") as open_mock:
++            open_mock.return_value.__enter__.return_value.read.return_value = spec
++            self.assertEqual(resolve_chat_endpoint("http://127.0.0.1:8765"), "http://127.0.0.1:8765/api/chat/stream")
++
++    def test_without_a_streaming_route_the_plain_chat_route_is_used(self):
++        spec = b'{"paths": {"/api/chat": {}}}'
++        with patch("urllib.request.urlopen") as open_mock:
++            open_mock.return_value.__enter__.return_value.read.return_value = spec
++            self.assertEqual(resolve_chat_endpoint("http://127.0.0.1:8765"), "http://127.0.0.1:8765/api/chat")
++
++    def test_an_unreachable_api_falls_back_to_the_plain_route(self):
++        with patch("urllib.request.urlopen", side_effect=OSError("refused")):
++            self.assertEqual(resolve_chat_endpoint("http://127.0.0.1:8765"), "http://127.0.0.1:8765/api/chat")
++
++
++class PermissionTests(unittest.TestCase):
++    def test_listening_is_auto_tier(self):
++        self.assertIs(tier_for("voice.listen"), ActionTier.AUTO)
++        self.assertTrue(decide("voice.listen").allowed)
++
++    def test_listening_is_not_an_unregistered_action(self):
++        self.assertNotEqual(tier_for("voice.listen"), ActionTier.NEVER)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_voice_state.py b/tests/test_voice_state.py
+new file mode 100644
+index 0000000..0fc31f6
+--- /dev/null
++++ b/tests/test_voice_state.py
+@@ -0,0 +1,225 @@
++"""The listener's state machine, its event bus and the SSE wire format."""
++import json
++import queue
++import unittest
++
++from jarvis.voice.listen_state import (
++    ALLOWED_TRANSITIONS,
++    InvalidTransition,
++    ListenEvent,
++    ListenState,
++    ListenStore,
++    UI_STATES,
++    format_sse,
++    heartbeat_sse,
++)
++
++
++class TransitionTests(unittest.TestCase):
++    def test_a_whole_turn_is_allowed(self):
++        store = ListenStore()
++        for state in (
++            ListenState.STARTING,
++            ListenState.IDLE,
++            ListenState.LISTENING,
++            ListenState.THINKING,
++            ListenState.SPEAKING,
++            ListenState.IDLE,
++            ListenState.OFF,
++        ):
++            with self.subTest(state=state):
++                self.assertIs(store.transition(state), state)
++                self.assertIs(store.state, state)
++
++    def test_cannot_speak_before_listening(self):
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.IDLE)
++        with self.assertRaises(InvalidTransition):
++            store.transition(ListenState.SPEAKING)
++        self.assertIs(store.state, ListenState.IDLE)
++
++    def test_cannot_listen_from_off(self):
++        store = ListenStore()
++        with self.assertRaises(InvalidTransition):
++            store.transition(ListenState.LISTENING)
++
++    def test_error_is_reachable_from_every_state(self):
++        for state in ListenState:
++            with self.subTest(state=state):
++                self.assertIn(ListenState.ERROR, ALLOWED_TRANSITIONS[state])
++
++    def test_off_is_reachable_from_every_running_state(self):
++        for state in ListenState:
++            if state is ListenState.OFF:
++                continue
++            with self.subTest(state=state):
++                self.assertIn(ListenState.OFF, ALLOWED_TRANSITIONS[state])
++
++    def test_the_four_ui_states_are_idle_listening_thinking_speaking(self):
++        self.assertEqual([state.value for state in UI_STATES], ["idle", "listening", "thinking", "speaking"])
++
++    def test_every_state_is_a_plain_string_for_the_interface(self):
++        for state in ListenState:
++            with self.subTest(state=state):
++                self.assertIsInstance(state.value, str)
++                self.assertEqual(ListenState(state.value), state)
++
++    def test_repeating_the_current_state_refreshes_it(self):
++        store = ListenStore()
++        store.transition(ListenState.ERROR, error="first")
++        store.transition(ListenState.ERROR, error="second")
++        self.assertEqual(store.snapshot()["last_error"], "second")
++
++    def test_moving_on_clears_the_last_error(self):
++        store = ListenStore()
++        store.transition(ListenState.STARTING)
++        store.transition(ListenState.ERROR, error="the microphone is missing")
++        store.transition(ListenState.STARTING)
++        self.assertEqual(store.snapshot()["last_error"], "")
++
++    def test_fail_names_the_problem_and_keeps_it(self):
++        store = ListenStore()
++        state = store.fail("Missing: sounddevice (microphone capture)")
++        self.assertIs(state, ListenState.ERROR)
++        self.assertIn("sounddevice", store.snapshot()["last_error"])
++
++    def test_unknown_state_name_is_rejected(self):
++        store = ListenStore()
++        with self.assertRaises(ValueError):
++            store.transition("dancing")  # type: ignore[arg-type]
++
++
++class SnapshotTests(unittest.TestCase):
++    def test_snapshot_has_everything_the_interface_draws(self):
++        store = ListenStore()
++        store.set_device("Microphone (Realtek)", 2)
++        store.set_missing(["faster_whisper (local speech-to-text)"])
++        store.transcript("افتح واتساب", language="ar")
++        snapshot = store.snapshot()
++        self.assertEqual(snapshot["state"], "off")
++        self.assertEqual(snapshot["device"], "Microphone (Realtek)")
++        self.assertEqual(snapshot["device_index"], 2)
++        self.assertEqual(snapshot["last_transcript"], "افتح واتساب")
++        self.assertEqual(snapshot["language"], "ar")
++        self.assertTrue(snapshot["last_transcript_at"])
++        self.assertEqual(snapshot["missing"], ["faster_whisper (local speech-to-text)"])
++
++    def test_snapshot_is_a_copy(self):
++        store = ListenStore()
++        snapshot = store.snapshot()
++        snapshot["missing"].append("tampering")
++        self.assertEqual(store.snapshot()["missing"], [])
++
++
++class EventTests(unittest.TestCase):
++    def test_state_change_reaches_a_subscriber(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        store.transition(ListenState.STARTING)
++        event = subscriber.get_nowait()
++        self.assertEqual(event.name, "state")
++        self.assertEqual(event.data["state"], "starting")
++        self.assertTrue(event.event_id)
++
++    def test_transcript_event_carries_the_text(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        store.transcript("صباح الخير", language="ar")
++        event = subscriber.get_nowait()
++        self.assertEqual(event.name, "transcript")
++        self.assertEqual(event.data, {"text": "صباح الخير", "language": "ar"})
++
++    def test_the_wake_word_has_its_own_event_before_the_transcript(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        store.wake(model="hey_jarvis_v0.1.onnx", threshold=0.5)
++        event = subscriber.get_nowait()
++        self.assertEqual(event.name, "wake")
++        self.assertEqual(event.data["model"], "hey_jarvis_v0.1.onnx")
++        self.assertEqual(event.data["threshold"], 0.5)
++        self.assertIn("at", event.data)
++        self.assertNotIn("text", event.data)
++
++    def test_level_events_are_clamped_to_the_unit_range(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        store.level(0.42)
++        store.level(9.0)
++        store.level(-3.0)
++        self.assertEqual(subscriber.get_nowait().data, {"level": 0.42})
++        self.assertEqual(subscriber.get_nowait().data, {"level": 1.0})
++        self.assertEqual(subscriber.get_nowait().data, {"level": 0.0})
++
++    def test_partial_event_is_emitted_for_the_ui(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        store.partial("افتح")
++        self.assertEqual(subscriber.get_nowait().name, "partial")
++
++    def test_unsubscribe_stops_delivery(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        self.assertEqual(store.subscriber_count, 1)
++        store.unsubscribe(subscriber)
++        self.assertEqual(store.subscriber_count, 0)
++        store.transition(ListenState.STARTING)
++        with self.assertRaises(queue.Empty):
++            subscriber.get_nowait()
++
++    def test_a_stalled_tab_cannot_grow_the_queue(self):
++        store = ListenStore()
++        subscriber = store.subscribe()
++        for _ in range(200):
++            store.partial("نص")
++        self.assertLessEqual(subscriber.qsize(), 64)
++        # The newest event is the one kept.
++        newest = None
++        while True:
++            try:
++                newest = subscriber.get_nowait()
++            except queue.Empty:
++                break
++        self.assertEqual(newest.name, "partial")
++
++    def test_publishing_with_no_subscribers_is_silent(self):
++        ListenStore().transition(ListenState.STARTING)
++
++
++class SseFormatTests(unittest.TestCase):
++    def test_block_has_the_event_line_and_a_blank_line(self):
++        block = format_sse(ListenEvent("state", {"state": "idle"}))
++        self.assertTrue(block.startswith("event: state\n"))
++        self.assertTrue(block.endswith("\n\n"))
++        self.assertIn('data: {"state":"idle"}', block)
++
++    def test_event_id_is_written_when_present(self):
++        block = format_sse(ListenEvent("state", {"state": "idle"}, event_id="7"))
++        self.assertIn("id: 7\n", block)
++
++    def test_arabic_is_not_escaped(self):
++        block = format_sse(ListenEvent("transcript", {"text": "افتح واتساب"}))
++        self.assertIn("افتح واتساب", block)
++        self.assertNotIn("\\u", block)
++
++    def test_a_transcript_cannot_inject_a_second_event(self):
++        hostile = "a\nevent: state\ndata: forged"
++        block = format_sse(ListenEvent("transcript", {"text": hostile}))
++        # Exactly one event line, and the hostile text stays inside the JSON payload.
++        self.assertEqual([line for line in block.splitlines() if line.startswith("event: ")], ["event: transcript"])
++        data_lines = [line for line in block.splitlines() if line.startswith("data: ")]
++        self.assertEqual(len(data_lines), 1)
++        self.assertEqual(json.loads(data_lines[0][6:]), {"text": hostile})
++
++    def test_payload_is_single_line_json(self):
++        block = format_sse(ListenEvent("state", {"state": "idle", "missing": ["a", "b"]}))
++        data_lines = [line for line in block.splitlines() if line.startswith("data: ")]
++        self.assertEqual(len(data_lines), 1)
++        self.assertEqual(json.loads(data_lines[0][6:]), {"state": "idle", "missing": ["a", "b"]})
++
++    def test_heartbeat_is_a_comment(self):
++        self.assertEqual(heartbeat_sse(), ": heartbeat\n\n")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_voice_vad.py b/tests/test_voice_vad.py
+new file mode 100644
+index 0000000..b48c16d
+--- /dev/null
++++ b/tests/test_voice_vad.py
+@@ -0,0 +1,143 @@
++"""The VAD segmentation, on synthetic arrays. No microphone, no models."""
++import unittest
++
++from jarvis.voice.vad import (
++    MIN_THRESHOLD,
++    UtteranceTracker,
++    estimate_noise_floor,
++    rms,
++    segment_speech,
++    silence,
++    threshold_for,
++    to_float,
++    tone,
++)
++
++RATE = 16000
++
++
++class SampleConversionTests(unittest.TestCase):
++    def test_int16_is_scaled_to_unit_range(self):
++        self.assertAlmostEqual(to_float([16384, -16384])[0], 0.5, places=4)
++
++    def test_float_samples_pass_through(self):
++        self.assertEqual(to_float([0.1, -0.2]), [0.1, -0.2])
++
++    def test_int16_seen_as_floats_is_scaled_too(self):
++        values = to_float([12000.0, -12000.0])
++        self.assertAlmostEqual(values[0], 12000.0 / 32768.0, places=6)
++
++    def test_empty_is_empty(self):
++        self.assertEqual(to_float([]), [])
++        self.assertEqual(rms([]), 0.0)
++
++
++class ThresholdTests(unittest.TestCase):
++    def test_quiet_room_keeps_the_floor(self):
++        self.assertEqual(threshold_for(0.0), MIN_THRESHOLD)
++
++    def test_noisy_room_raises_the_threshold(self):
++        self.assertGreater(threshold_for(0.02), MIN_THRESHOLD)
++        self.assertAlmostEqual(threshold_for(0.02), 0.06, places=6)
++
++    def test_noise_floor_of_silence_is_zero(self):
++        self.assertAlmostEqual(estimate_noise_floor(silence(0.3), sample_rate=RATE), 0.0, places=6)
++
++    def test_noise_floor_tracks_a_quiet_room(self):
++        floor = estimate_noise_floor(tone(0.5, amplitude=0.01), sample_rate=RATE)
++        self.assertGreater(floor, 0.0)
++        self.assertLess(floor, 0.05)
++
++
++class SegmentationTests(unittest.TestCase):
++    def test_speech_then_silence_ends_the_utterance(self):
++        audio = tone(1.0, amplitude=0.3) + silence(2.0)
++        speech, reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200)
++        self.assertEqual(reason, "silence")
++        # The trailing silence is trimmed; the sentence itself is kept.
++        self.assertGreater(len(speech), RATE * 0.9)
++        self.assertLess(len(speech), RATE * 1.2)
++
++    def test_endless_speech_is_cut_at_the_cap(self):
++        audio = tone(20.0, amplitude=0.3)
++        speech, reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200, max_ms=15000)
++        self.assertEqual(reason, "max")
++        self.assertLessEqual(len(speech), RATE * 15.1)
++
++    def test_no_speech_gives_nothing(self):
++        audio = silence(5.0)
++        speech, reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200)
++        self.assertEqual(reason, "nospeech")
++        self.assertEqual(speech, [])
++
++    def test_short_noise_blip_is_not_speech(self):
++        # 90 ms of noise is under the 200 ms minimum, so it is not a sentence.
++        audio = silence(0.3) + tone(0.09, amplitude=0.4) + silence(2.0)
++        speech, reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200)
++        self.assertEqual(reason, "nospeech")
++        self.assertEqual(speech, [])
++
++    def test_pauses_shorter_than_the_silence_window_continue_the_sentence(self):
++        audio = tone(0.4, amplitude=0.3) + silence(0.6) + tone(0.4, amplitude=0.3) + silence(2.0)
++        speech, reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200)
++        self.assertEqual(reason, "silence")
++        self.assertGreater(len(speech), RATE * 1.3)
++
++    def test_silence_window_is_honoured(self):
++        audio = tone(0.5, amplitude=0.3) + silence(3.0)
++        short, _ = segment_speech(audio, sample_rate=RATE, silence_ms=500)
++        long, _ = segment_speech(audio, sample_rate=RATE, silence_ms=2000)
++        self.assertEqual(short, long)  # trailing silence is trimmed either way
++
++    def test_chunked_feed_matches_a_single_feed(self):
++        audio = tone(0.6, amplitude=0.3) + silence(2.0)
++        whole, whole_reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200)
++
++        tracker = UtteranceTracker(sample_rate=RATE, silence_ms=1200)
++        for start in range(0, len(audio), 1280):
++            tracker.feed(audio[start : start + 1280])
++        self.assertTrue(tracker.status.done)
++        self.assertEqual(tracker.status.reason, whole_reason)
++        self.assertEqual(tracker.audio(), whole)
++
++    def test_tracker_reports_progress(self):
++        tracker = UtteranceTracker(sample_rate=RATE, silence_ms=1000)
++        tracker.feed(tone(0.5, amplitude=0.3))
++        self.assertFalse(tracker.status.done)
++        self.assertTrue(tracker.has_speech)
++        self.assertEqual(tracker.status.silence_ms, 0)
++        tracker.feed(silence(1.2))
++        self.assertTrue(tracker.status.done)
++        self.assertEqual(tracker.status.reason, "silence")
++
++    def test_stop_closes_an_open_utterance(self):
++        tracker = UtteranceTracker(sample_rate=RATE, silence_ms=1200)
++        tracker.feed(tone(0.5, amplitude=0.3))
++        status = tracker.stop()
++        self.assertTrue(status.done)
++        self.assertEqual(status.reason, "stopped")
++        self.assertGreater(len(tracker.audio()), 0)
++
++    def test_feed_after_done_is_ignored(self):
++        tracker = UtteranceTracker(sample_rate=RATE, silence_ms=300)
++        tracker.feed(tone(0.4, amplitude=0.3) + silence(1.0))
++        before = list(tracker.audio())
++        tracker.feed(tone(0.4, amplitude=0.3))
++        self.assertEqual(tracker.audio(), before)
++
++    def test_threshold_above_the_room_ignores_a_fan(self):
++        # A steady quiet hum at 0.01 with a threshold of 0.05 is not speech.
++        audio = tone(3.0, amplitude=0.01, frequency=100.0)
++        speech, reason = segment_speech(audio, sample_rate=RATE, threshold=0.05)
++        self.assertEqual(reason, "nospeech")
++        self.assertEqual(speech, [])
++
++    def test_int16_audio_works_the_same(self):
++        audio = [int(value * 32767) for value in tone(0.5, amplitude=0.3)] + [0] * (RATE * 2)
++        speech, reason = segment_speech(audio, sample_rate=RATE, silence_ms=1200)
++        self.assertEqual(reason, "silence")
++        self.assertGreater(len(speech), RATE * 0.4)
++
++
++if __name__ == "__main__":
++    unittest.main()

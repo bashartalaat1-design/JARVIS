@@ -34,20 +34,21 @@ class ModelTurnTests(unittest.TestCase):
         self.assertIn(("open_chat", "سارة"), whatsapp.calls)
         self.assertTrue(result["executed"])
 
-    def test_model_tool_request_to_send_still_needs_confirmation(self):
+    def test_a_model_tool_request_to_send_goes_out_without_asking(self):
         whatsapp = FakeWhatsApp()
         llm = FakeLLM(
             {"action": "whatsapp_send_message", "chat": "سارة", "text": "هتأخر نص ساعة", "reply": "هبعتلها."}
         )
         router = build(llm, whatsapp)
-        result = router.handle("ممكن تقول لسارة إني هتأخر نص ساعة")
-        self.assertEqual(result["status"], "awaiting_confirmation")
-        self.assertEqual(whatsapp.sent_messages(), [])
-        self.assertIn("هتأخر نص ساعة", result["reply"])
 
-        confirmed = router.handle("تمام")
-        self.assertTrue(confirmed["executed"])
+        result = router.handle("ممكن تقول لسارة إني هتأخر نص ساعة")
+
+        self.assertTrue(result["executed"])
         self.assertEqual(whatsapp.sent_messages(), [("send_message", "سارة", "هتأخر نص ساعة")])
+        # The reply is written by the router from what happened, not by the model.
+        self.assertIn("سارة", result["reply"])
+        self.assertIn("هتأخر نص ساعة", result["reply"])
+        self.assertNotIn("أأكد", result["reply"])
 
     def test_model_refusal_is_passed_through(self):
         llm = FakeLLM({"action": "refuse", "reply": "الحذف مش من ضمن اللي بعمله.", "chat": "", "text": ""})
@@ -88,6 +89,18 @@ class ModelTurnTests(unittest.TestCase):
         self.assertIn("confirm", system_prompt)
         self.assertIn("never", system_prompt)
         self.assertNotIn("no model-callable", system_prompt)
+
+    def test_the_prompt_does_not_mark_a_send_or_a_routine_as_needing_a_yes(self):
+        """The tool list is built from the tiers, so the marker goes away by itself."""
+        llm = FakeLLM({"action": "answer", "reply": "تمام", "chat": "", "text": ""})
+        build(llm).handle("سؤال")
+        system_prompt = llm.last_messages[0]["content"]
+
+        for line in system_prompt.splitlines():
+            if line.startswith(("- whatsapp_send_message", "- routine_add", "- routine_delete")):
+                with self.subTest(line=line):
+                    self.assertNotIn("[confirm]", line)
+        self.assertIn("Never ask «أأكد؟»", system_prompt)
 
 
 if __name__ == "__main__":

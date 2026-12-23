@@ -1,0 +1,114 @@
+/* The 3D studio: near-black workspace, cyan hairlines, translucent floating
+   panels. Same HUD language as the rest of the app, one surface deeper. */
+.m3d-studio {
+  --m3d-cyan: #5ce1e6;
+  --m3d-dim: #7f8ea3;
+  --m3d-line: rgba(92, 225, 230, 0.18);
+  --m3d-glass: rgba(10, 20, 32, 0.72);
+  color: #dff0ff;
+  font-size: 13px;
+}
+
+.m3d-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.m3d-tab {
+  flex: 1 1 120px;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 9px 12px; border: 1px solid var(--m3d-line); border-radius: 10px;
+  background: rgba(9, 18, 30, 0.6); color: #cfe6f5; cursor: pointer; text-align: right;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.m3d-tab b { font-size: 13px; font-weight: 600; }
+.m3d-tab span { font-size: 11px; color: var(--m3d-dim); }
+.m3d-tab:hover { border-color: rgba(92, 225, 230, 0.45); }
+.m3d-tab.on { border-color: var(--m3d-cyan); box-shadow: 0 0 18px rgba(92, 225, 230, 0.22), inset 0 0 12px rgba(92, 225, 230, 0.08); background: rgba(14, 32, 48, 0.85); }
+
+.m3d-subtabs { display: flex; gap: 8px; margin-bottom: 10px; }
+
+.m3d-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.m3d-input, .m3d-select {
+  background: rgba(8, 16, 26, 0.9); border: 1px solid var(--m3d-line); color: #e8f6ff;
+  border-radius: 8px; padding: 7px 10px; font: inherit; min-width: 0;
+}
+.m3d-input { flex: 1 1 260px; }
+.m3d-input:focus, .m3d-select:focus { outline: none; border-color: var(--m3d-cyan); box-shadow: 0 0 0 2px rgba(92, 225, 230, 0.15); }
+.m3d-hint { margin: 4px 0 10px; font-size: 11.5px; color: var(--m3d-dim); line-height: 1.7; }
+
+.m3d-body { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 12px; align-items: start; }
+.m3d-body-tall { grid-template-columns: minmax(0, 1fr); }
+.m3d-canvas {
+  position: relative; min-height: 420px; height: 52vh; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--m3d-line);
+  background: radial-gradient(120% 90% at 50% 0%, #0b1a28 0%, #05090f 70%);
+  box-shadow: inset 0 0 40px rgba(92, 225, 230, 0.06);
+}
+.m3d-canvas canvas { display: block; width: 100% !important; height: 100% !important; }
+
+.m3d-side { display: flex; flex-direction: column; gap: 10px; max-height: 52vh; overflow-y: auto; padding-left: 2px; }
+.m3d-block {
+  border: 1px solid var(--m3d-line); border-radius: 12px; padding: 10px 12px;
+  background: var(--m3d-glass); backdrop-filter: blur(8px);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+.m3d-block b { display: block; margin-bottom: 6px; color: #bfe9ff; font-size: 12.5px; }
+.m3d-fine { margin: 3px 0; font-size: 11.5px; color: var(--m3d-dim); line-height: 1.75; }
+.m3d-row { display: flex; align-items: center; gap: 8px; margin: 5px 0; font-size: 11.5px; color: #b9d4e6; }
+.m3d-row input[type='range'] { flex: 1; accent-color: var(--m3d-cyan); }
+.m3d-row span { min-width: 62px; text-align: left; color: #eaf7ff; font-variant-numeric: tabular-nums; }
+.m3d-row .m3d-input { padding: 4px 8px; }
+.m3d-buttons { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.m3d-tag { font-size: 10px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--m3d-line); color: var(--m3d-cyan); }
+.m3d-notice { margin-top: 8px; padding: 8px 10px; border-radius: 8px; font-size: 11.5px; background: rgba(92, 225, 230, 0.08); border: 1px solid rgba(92, 225, 230, 0.28); }
+.m3d-notice.warn { background: rgba(255, 209, 102, 0.08); border-color: rgba(255, 209, 102, 0.4); color: #ffe6a8; }
+.m3d-inspector { display: flex; flex-direction: column; gap: 2px; }
+
+.btn.on { border-color: var(--m3d-cyan); box-shadow: 0 0 12px rgba(92, 225, 230, 0.3); color: #eafcff; }
+
+.m3d-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.m3d-panel { border: 1px solid var(--m3d-line); border-radius: 12px; padding: 12px; background: var(--m3d-glass); }
+.m3d-title { margin: 0 0 6px; font-size: 14px; color: #bfe9ff; }
+.m3d-two { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 12px; align-items: start; margin-top: 8px; }
+.m3d-canvas2 {
+  width: 100%; height: 320px; border-radius: 10px; border: 1px solid var(--m3d-line);
+  background: #05090f;
+}
+.m3d-canvas2.tall { height: 260px; }
+.m3d-net { margin-top: 12px; border: 1px solid var(--m3d-line); border-radius: 12px; padding: 8px; background: rgba(8, 16, 26, 0.7); }
+.m3d-svg { width: 100%; height: auto; background: #05090f; border-radius: 10px; border: 1px solid var(--m3d-line); }
+.m3d-reaction { display: flex; flex-direction: column; gap: 6px; }
+.m3d-equation {
+  font-size: 16px; padding: 10px 12px; border-radius: 10px; direction: ltr; text-align: center;
+  background: rgba(92, 225, 230, 0.07); border: 1px solid rgba(92, 225, 230, 0.3); color: #eafcff;
+  font-variant-numeric: tabular-nums;
+}
+.m3d-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0; }
+.m3d-formula { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; font-size: 11.5px; padding: 3px 0; border-bottom: 1px dashed rgba(92, 225, 230, 0.12); }
+.m3d-formula code { direction: ltr; color: var(--m3d-cyan); font-size: 11.5px; }
+.m3d-formula b { color: #eafcff; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 900px) {
+  .m3d-body { grid-template-columns: minmax(0, 1fr); }
+  .m3d-side { max-height: none; }
+  .m3d-two { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* The studio needs the whole width: a viewer, a scene and a sidebar do not fit
+   in a half-width panel. */
+.drawers .panel-wide { grid-column: 1 / -1; }
+
+/* Hand layer: the bin target, the hand cursor, and the camera preview. */
+.m3d-bin {
+  position: absolute; top: 10px; left: 10px; z-index: 3;
+  padding: 6px 10px; border-radius: 10px; font-size: 11px;
+  border: 1px dashed rgba(92, 225, 230, 0.35); color: #7f8ea3;
+  background: rgba(8, 16, 26, 0.6); pointer-events: none;
+  transition: all .15s;
+}
+.m3d-bin.armed { border-color: rgba(255, 107, 139, 0.8); color: #ff9db1; box-shadow: 0 0 18px rgba(255, 107, 139, 0.35); }
+.m3d-cursor {
+  position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%;
+  background: rgba(92, 225, 230, 0.85); box-shadow: 0 0 14px rgba(92, 225, 230, 0.8);
+  pointer-events: none; z-index: 40;
+}
+.m3d-cam { position: relative; width: 100%; margin: 8px 0; border-radius: 10px; overflow: hidden; border: 1px solid var(--m3d-line); }
+.m3d-video { width: 100%; display: block; transform: scaleX(-1); }
+.m3d-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }

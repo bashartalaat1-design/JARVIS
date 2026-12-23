@@ -2,10 +2,33 @@ fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
 pydantic>=2.8,<3.0
 pydantic-settings>=2.4,<3.0
+# The TV tools speak webOS over a WebSocket. uvicorn[standard] already installs
+# this; it is named here so the TV tools do not depend on that being the extra
+# that was installed.
+websockets>=12,<16
+# The television transport itself: the upgrade request, the signed register manifest
+# and the pointer-input frames come from pywebostv, which is bundled in
+# vendor/python (with ws4py, its only dependency) so nothing has to be installed.
+# Pinned here so a virtualenv copy and the bundled one are the same version.
+pywebostv==0.8.9
+ws4py==0.6.0
 python-dotenv>=1.0,<2.0
 edge-tts>=7.3.0,<8
 pypdf>=5,<7
 python-docx>=1.1,<2
+python-pptx>=1.0,<2
 openpyxl>=3.1,<4
 Pillow>=10.4,<13
 pywinauto>=0.6.9,<0.7
+winrt-Windows.UI.Notifications>=4!10.0.28000; sys_platform == 'win32' and python_version >= '3.11'
+winrt-Windows.UI.Notifications.Management>=4!10.0.28000; sys_platform == 'win32' and python_version >= '3.11'
+pytesseract>=0.3.10,<0.4
+# ---- Wake word + local speech-to-text (fully offline, optional at runtime) ----
+# The listener imports these lazily: if any is missing, /api/voice/listen/status
+# names it and the rest of JARVIS keeps working.
+numpy>=1.26,<3
+sounddevice>=0.4.6,<0.6
+miniaudio>=1.59,<2
+openwakeword>=0.6.0,<0.7
+onnxruntime>=1.17,<2; sys_platform == 'win32'
+faster-whisper>=1.0.3,<2

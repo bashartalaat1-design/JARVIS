@@ -1003,6 +1003,30 @@ class InputController:
         return self.pointer()
 
     # -- guards -----------------------------------------------------------
+    def guard(self, action: str, *, needs_focus: bool = False) -> dict[str, Any] | None:
+        """The same secure-desktop and password-field check, for other callers.
+
+        ``control_actions`` reads the window before it clicks, and it must refuse
+        the secure desktop before it reads a single element: this is that check,
+        with the same tier lookup and the same refusal wording as every primitive.
+        """
+        return self._guard(action, needs_focus=needs_focus)
+
+    def screen_bounds(self) -> dict[str, int]:
+        """The virtual screen in physical pixels, for mapping a picture back."""
+        return self._screen_bounds()
+
+    def prepare_for_capture(self) -> None:
+        """Make the process DPI aware, so a picture's pixels are the screen's pixels.
+
+        The OCR fallback screenshots the desktop and maps the words back to screen
+        coordinates. On a scaled display that mapping is only right once the process
+        is per-monitor DPI aware, and the first input action is what normally does
+        it. Reading the screen can come first, so it asks for it explicitly.
+        """
+        if self.dpi_aware:
+            _ensure_dpi_awareness()
+
     def _guard(self, action: str, *, needs_focus: bool = False) -> dict[str, Any] | None:
         decision = decide(action)
         if not decision.allowed:

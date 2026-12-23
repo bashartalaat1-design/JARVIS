@@ -4,7 +4,8 @@ Order of work, cheapest and safest first:
 
 1. A pending confirmation is settled by "أيوه" or "لأ". No model involved.
 2. Deterministic intents ("افتح واتساب", "ابعت لأحمد: ...", "مين بعتلي")
-   are resolved in code. Sending still needs the confirmation step.
+   are resolved in code. A send goes out through the controller's verified-chat
+   gate, and the reply says exactly what went to which chat.
 3. Anything else goes to the local model once, as a structured tool request,
    and the answer is dispatched through the same permission boundary.
 
@@ -29,7 +30,7 @@ from jarvis.desktop.intents import parse_intent
 from jarvis.intelligence.prompts import build_system_prompt, tool_request_instructions
 from jarvis.notifications.service import NotificationsUnavailable
 from jarvis.security.permissions import ActionTier, decide
-from jarvis.whatsapp.desktop import WhatsAppError, WhatsAppUnavailable
+from jarvis.whatsapp.desktop import ChatNotVerified, WhatsAppError, WhatsAppUnavailable
 
 
 class ToolDecision(BaseModel):
@@ -368,8 +369,18 @@ class AssistantRouter:
             lines.append("(مقروءة من صورة الشاشة، فممكن يكون فيها أخطاء.)")
         return self._result("\n".join(lines), action="whatsapp.read_messages", executed=True, detail=result)
 
-    # -- sending, with one confirmation -----------------------------------
+    # -- sending -----------------------------------------------------------
     def _prepare_send(self, chat: str, text: str) -> dict[str, Any]:
+        """Send the message now, or arm one token when the boundary says confirm.
+
+        Sending is auto tier: he already named the chat and said the words, so a
+        second question is only a thing to click through. What keeps it safe is
+        inside the controller, not in front of it: ``send_message`` opens the chat,
+        refuses unless the header matches the name he gave, and types nothing when
+        it does not. The token flow below is still here and still tested, because
+        the router obeys the tier instead of restating it: put the tier back to
+        confirm and the one confirmation comes back with it.
+        """
         chat = (chat or "").strip()
         text = (text or "").strip()
 
@@ -389,6 +400,8 @@ class AssistantRouter:
         decision = decide("whatsapp.send_message", confirmed=False)
         if not decision.allowed and decision.tier is ActionTier.NEVER:
             return self._result(decision.reason, action="whatsapp.send_message", status="refused")
+        if decision.tier is not ActionTier.CONFIRM:
+            return self._send_now(chat, text)
 
         token = secrets.token_urlsafe(24)
         now = time.monotonic()
@@ -448,29 +461,70 @@ class AssistantRouter:
         if not decision.allowed:
             return self._result(decision.reason, action="whatsapp.send_message", status="refused")
 
+        return self._send(current.chat, current.text)
+
+    def _send_now(self, chat: str, text: str) -> dict[str, Any]:
+        """Auto tier: send it, and say afterwards exactly what went to which chat."""
+        return self._send(chat, text)
+
+    def _send(self, chat: str, text: str) -> dict[str, Any]:
+        """The one place a message leaves the machine, whichever tier allowed it.
+
+        The verified-chat gate is the controller's, and it raises before a
+        character is typed. So a chat that cannot be confirmed is a refusal with
+        nothing sent, not a send that might have reached the wrong person.
+        """
         try:
-            result = self.whatsapp.send_message(current.text, current.chat)
+            result = self.whatsapp.send_message(text, chat)
+        except ChatNotVerified as exc:
+            self._audit("whatsapp_send_refused", {"chat": chat[:80], "reason": _clip(str(exc), 200)})
+            return self._result(
+                f"مبعتتش حاجة: مش عارف أتأكد إن شات {chat} هو اللي فتح، "
+                "والرسالة ما اتكتبتش أصلاً. افتح الشات بنفسك أو قولي اسمه بالظبط وأنا أجرب تاني.",
+                action="whatsapp.send_message",
+                status="refused",
+                detail={"chat": chat, "reason": "chat_not_verified"},
+            )
         except (WhatsAppUnavailable, WhatsAppError) as exc:
+            self._audit("whatsapp_send_failed", {"chat": chat[:80], "reason": _clip(str(exc), 200)})
             return self._result(
                 f"محاولتش أبعت: {_clip(str(exc), 240)}",
                 action="whatsapp.send_message",
                 status="failed",
             )
 
-        if result.get("sent"):
-            self._last_chat = current.chat
+        sent = bool(result.get("sent"))
+        self._audit(
+            "whatsapp_message_sent" if sent else "whatsapp_message_unverified",
+            {
+                "chat": chat[:80],
+                "chars": len(text),
+                "verified_by": str(result.get("verified_by") or ""),
+            },
+        )
+        if sent:
+            self._last_chat = chat
             return self._result(
-                f"اتبعتت لـ {current.chat}: «{_clip(current.text, 120)}».",
+                f"اتبعتت لـ {chat}: «{_clip(text, 120)}».",
                 action="whatsapp.send_message",
                 executed=True,
-                detail={"chat": current.chat, "chars": len(current.text)},
+                detail={"chat": chat, "chars": len(text)},
             )
         return self._result(
-            f"ضغطت Enter بس مش متأكد إن الرسالة اتبعتت لـ {current.chat}. بص على الشات.",
+            f"ضغطت Enter بس مش متأكد إن الرسالة اتبعتت لـ {chat}. بص على الشات.",
             action="whatsapp.send_message",
             status="unverified",
             detail=result,
         )
+
+    def _audit(self, event: str, detail: dict[str, Any]) -> None:
+        """One audit row. A log that is down never stops a send being reported."""
+        if self.audit is None:
+            return
+        try:
+            self.audit.record(event, detail)
+        except Exception:
+            pass
 
     def _cancel(self, pending: PendingSend) -> dict[str, Any]:
         with self._lock:
@@ -534,7 +588,7 @@ class AssistantRouter:
     def _capabilities(self) -> dict[str, Any]:
         return self._result(
             "أعرف أفتح واتساب، وأفتح شات باسم، وأقرا آخر الرسايل، وأقولك مين بعتلك "
-            "من إشعارات ويندوز. وببعت رسالة بعد تأكيد واحد بيوريك النص بالظبط. "
+            "من إشعارات ويندوز. وببعت الرسالة على طول وأقولك بعتت إيه لمين. "
             "الحذف والدفع وتغيير إعدادات الجهاز وتثبيت البرامج مش بعملها.",
             action="answer",
         )

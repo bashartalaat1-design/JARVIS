@@ -40,6 +40,15 @@ class WhatsAppError(RuntimeError):
     """A step of a WhatsApp action failed and nothing further was attempted."""
 
 
+class ChatNotVerified(WhatsAppError):
+    """The chat could not be confirmed as the one he named, so nothing was typed.
+
+    It is a subclass of ``WhatsAppError`` so every caller that already treats a
+    failed send as a failure keeps doing that, and its own type so the reply can
+    say the true thing: the message never left, because the chat was not checked.
+    """
+
+
 WINDOW_TITLE = re.compile(r"whatsapp", re.IGNORECASE)
 SEARCH_HINTS = re.compile(r"(search|بحث|ابحث|type to search|search or start)", re.IGNORECASE)
 MESSAGE_HINTS = re.compile(r"(type a message|اكتب رسال|type a message|message|رساله|رسالة)", re.IGNORECASE)
@@ -533,7 +542,10 @@ class WhatsAppDesktop:
         except Exception as exc:  # pragma: no cover - pywinauto is a hard dependency
             raise WhatsAppError(f"Keyboard typing is unavailable: {exc}") from exc
 
-        escaped = text.replace("{", "{{").replace("}", "}}")
+        # pywinauto treats + ^ % ~ ( ) { } as key syntax, and ~ means Enter, so an
+        # unescaped message can be sent in pieces or paste the clipboard. escape_keys
+        # turns every one of them into literal text and a newline into Shift+Enter.
+        escaped = self.escape_keys(text)
         try:
             send_keys(escaped, with_spaces=True, pause=0.005)
             time.sleep(0.25)
@@ -543,22 +555,49 @@ class WhatsAppDesktop:
             raise WhatsAppError(f"Could not type into WhatsApp: {exc}") from exc
 
         time.sleep(self.SEND_WAIT_SECONDS)
+
+        # Read the composer back when the window exposes it: an empty composer means
+        # Enter really sent the message. When it cannot be read, say so instead of
+        # claiming a send that may not have happened.
+        sent: bool | None = None
+        box = self._find_message_box(window)
+        if box is not None:
+            try:
+                sent = _squash(self._edit_text(box)) == ""
+            except Exception:
+                sent = None
+
         if self.audit is not None:
             self.audit.record(
                 "whatsapp_message_send_attempted",
-                {"chat": (chat or "")[:80], "chars": len(text), "confirmed_sent": None, "mode": "keyboard"},
+                {"chat": (chat or "")[:80], "chars": len(text), "confirmed_sent": sent, "mode": "keyboard"},
             )
+        if sent is False:
+            return {
+                "status": "not_confirmed",
+                "sent": False,
+                "chat": chat or "",
+                "chars": len(text),
+                "verified_by": "composer_read_back",
+                "note": (
+                    "Enter was pressed but the message box still holds text, so JARVIS "
+                    "cannot confirm the message was sent."
+                ),
+            }
         return {
             "status": "sent",
             "sent": True,
             "chat": chat or "",
             "chars": len(text),
-            "verified_by": "keyboard_enter",
-            "note": "Typed into the focused chat and pressed Enter; no screen read-back.",
+            "verified_by": "composer_read_back" if sent else "keyboard_enter",
+            "note": "" if sent else (
+                "Typed into the focused chat and pressed Enter. The composer could not be "
+                "read back, so the send is unverified."
+            ),
         }
 
     def send_message(self, text: str, chat: str | None = None) -> dict[str, Any]:
-        """Send one message. The caller must already hold a confirmed token.
+        """Send one message now. The caller has already decided the message may go.
 
         The message goes out the way a person types it: open the chat, put the
         cursor in the composer, type the exact text, press Enter. WhatsApp's
@@ -574,9 +613,14 @@ class WhatsAppDesktop:
         window = self.ensure_open()
         self._verify_foreground(window)
         if chat:
-            self.open_chat(chat)
+            opened = self.open_chat(chat)
             window = self.ensure_open()
             self._verify_foreground(window)
+            if not opened.get("verified"):
+                raise ChatNotVerified(
+                    "The chat could not be confirmed, so nothing was typed or sent. "
+                    f'Opened header was "{str(opened.get("header") or "")[:40]}".'
+                )
 
         box = self._find_message_box(window)
         if box is not None:
