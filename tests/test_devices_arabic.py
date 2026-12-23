@@ -36,6 +36,10 @@ from jarvis.devices.arabic import (
         ("الاندرويد بتاعي", "phone"),
         ("الموبايلات", "phone"),
         ("اربط التلفزيون", "tv"),
+        ("غير اعدادات البطاريه في التلفون وخلي الشاشه متقفلش", "phone"),
+        ("الشاشة بتاعة التلفزيون", "tv"),
+        ("الشاشة مش بتقفل", "tv"),
+        ("سكرين التلفون", "phone"),
     ],
 )
 def test_the_sentence_names_the_device(text, expected):
@@ -71,6 +75,17 @@ def test_a_word_that_only_looks_like_a_prefix_is_not_stripped_into_a_match():
     # «كتاب» starts with ك but must not become «تاب», and «بلكونة» must not become a device.
     assert device_of("هات الكتاب")[0] is None
     assert device_of("افتح البلكونة")[0] is None
+
+
+def test_the_phones_own_screen_is_not_the_tv():
+    # His real sentence: the battery request was read as a TV order.
+    status, matches = device_of("غير اعدادات البطاريه في التلفون وخلي الشاشه متقفلش")
+    assert status == "phone"
+    assert {m.device for m in matches} == {"phone"}
+
+
+def test_a_lone_screen_word_still_means_the_tv():
+    assert device_of("افتح يوتيوب على الشاشة")[0] == "tv"
 
 
 def test_both_devices_named_is_reported_as_both():

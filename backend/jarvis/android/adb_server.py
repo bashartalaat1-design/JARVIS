@@ -323,6 +323,7 @@ class CommandResult:
 
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float], "subprocess.CompletedProcess[str]"]
+BinaryRunner = Callable[[Sequence[str], Mapping[str, str], float], "subprocess.CompletedProcess[bytes]"]
 
 
 def _default_runner(
@@ -331,6 +332,21 @@ def _default_runner(
     kwargs: dict[str, object] = {
         "capture_output": True,
         "text": True,
+        "timeout": timeout,
+        "env": dict(env),
+        "shell": False,
+        "check": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    return subprocess.run(list(argv), **kwargs)  # noqa: S603 - argument list, no shell
+
+
+def _default_binary_runner(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float
+) -> "subprocess.CompletedProcess[bytes]":
+    kwargs: dict[str, object] = {
+        "capture_output": True,
         "timeout": timeout,
         "env": dict(env),
         "shell": False,
@@ -357,6 +373,7 @@ class Adb:
         port: int | None = None,
         environ: Mapping[str, str] | None = None,
         runner: Runner | None = None,
+        binary_runner: BinaryRunner | None = None,
     ):
         self.adb_path = Path(adb_path) if adb_path else None
         env = dict(os.environ if environ is None else environ)
@@ -369,6 +386,7 @@ class Adb:
         self.port = port or ISOLATED_PORT
         self._environ = env
         self._runner = runner or _default_runner
+        self._binary_runner = binary_runner
         self._server_started = False
 
     # ----------------------------------------------------------------- plumbing
@@ -473,6 +491,36 @@ class Adb:
             return CommandResult(ok=False, reason="no_device")
         self.ensure_server()
         return self._exec(["-s", serial, "shell", *args], timeout=timeout)
+
+    def exec_out(
+        self, serial: str, *args: str, timeout: float = SHELL_TIMEOUT_SECONDS
+    ) -> tuple[bytes, CommandResult]:
+        """Binary output on one device: `exec-out` with no text decoding, for PNGs."""
+        if not serial:
+            return b"", CommandResult(ok=False, reason="no_device")
+        if self.adb_path is None:
+            return b"", CommandResult(ok=False, reason="no_binary")
+        self.ensure_server()
+        argv = [str(self.adb_path), "-s", serial, "exec-out", *args]
+        runner = self._binary_runner or _default_binary_runner
+        try:
+            completed = runner(argv, self.environment(), timeout)
+        except FileNotFoundError:
+            return b"", CommandResult(ok=False, reason="no_binary")
+        except subprocess.TimeoutExpired:
+            return b"", CommandResult(ok=False, reason="offline", detail="adb مردّش في الوقت المتاح.")
+        except OSError as exc:
+            return b"", CommandResult(ok=False, detail=f"adb مش قادر يشتغل: {exc}")
+        data = completed.stdout or b""
+        if completed.returncode == 0 and data:
+            return data, CommandResult(ok=True)
+        stderr = (completed.stderr or b"").decode("utf-8", "replace")
+        return data, CommandResult(
+            ok=False,
+            stderr=stderr,
+            reason=reason_for(stderr),
+            detail=stderr.strip()[:400],
+        )
 
     def read_setting(self, serial: str, namespace: str, key: str) -> CommandResult:
         return self.shell(serial, "settings", "get", namespace, key)

@@ -59,8 +59,6 @@ PHONE_TERMS: tuple[str, ...] = (
 TV_TERMS: tuple[str, ...] = (
     "تلفزيون",
     "تليفزيون",
-    "شاشه",
-    "شاشة",
     "tv",
     "television",
     "lg",
@@ -72,6 +70,10 @@ TV_TERMS: tuple[str, ...] = (
     "قنوات",
     "webos",
 )
+
+# «الشاشة» is not always the TV: «خلي الشاشة متقفلش» is the phone's own screen. It counts
+# as the TV only when the sentence names no phone at all.
+WEAK_TV_TERMS: tuple[str, ...] = ("شاشه", "شاشة")
 
 PAIRING_VERBS: tuple[str, ...] = (
     "اربط",
@@ -163,6 +165,11 @@ def _variants(token: str) -> list[str]:
     return variants
 
 
+def variants(token: str) -> list[str]:
+    """Public form of the prefix/suffix folding, for other Arabic name matchers."""
+    return _variants(token)
+
+
 def _term_set(terms: Iterable[str]) -> set[str]:
     return {normalize(term) for term in terms if normalize(term)}
 
@@ -207,12 +214,17 @@ def device_of(
     """
     phone = find_matches(text, phone_terms, "phone")
     tv = find_matches(text, tv_terms, "tv")
+    weak = find_matches(text, WEAK_TV_TERMS, "tv")
+
     if phone and tv:
         return "both", sorted(phone + tv, key=lambda m: m.index)
     if phone:
+        # «التلفون» beats «الشاشة»: the screen he means is the one in his hand.
         return "phone", phone
     if tv:
         return "tv", tv
+    if weak:
+        return "tv", weak
     return None, []
 
 
