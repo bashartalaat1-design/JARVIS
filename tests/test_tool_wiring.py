@@ -447,6 +447,11 @@ TURNS = {
     "android_files": {"tool_argument": "list"},
     "android_record": {"tool_argument": "start 5"},
     "android_clipboard": {"tool_argument": "read"},
+    "android_stay_awake": {"tool_argument": "keep"},
+    "android_doze_whitelist": {"tool_argument": "com.omniadb.host"},
+    "android_screen_timeout": {"tool_argument": "10"},
+    "android_search": {"tool_argument": "images cats"},
+    "android_open_url": {"tool_argument": "https://example.com"},
 }
 
 NOT_WIRED_AR = "مش موصولة بالشات"

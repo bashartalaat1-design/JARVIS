@@ -54,7 +54,11 @@ UI_TOOLS_CHARS = 93
 # Measured from the lines themselves, not estimated: the budget moves by exactly
 # what the lines cost, and nothing already in the prompt was shortened to pay.
 TV_TOOLS_CHARS = 799
-ANDROID_TOOLS_CHARS = 1440
+# 23 Dec 2026: five phone tools the first live run asked for - the three settings
+# that change (stay-awake, Doze whitelist, screen timeout) and the two that open a
+# page instead of typing into one (search, open-url). 8,846 -> 9,333 characters,
+# measured from the five lines themselves (487). Nothing was shortened to pay.
+ANDROID_TOOLS_CHARS = 1927
 MAX_PROMPT_CHARS = (
     int(OLD_PROMPT_CHARS * 0.45)
     + DOCUMENT_TOOLS_CHARS

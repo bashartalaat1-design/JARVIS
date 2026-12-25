@@ -205,6 +205,37 @@ class PhoneChatTests(DeviceCase):
         self.say("افتح واتساب على الموبايل")
         self.assertEqual(self.phone.calls[0][:2], ("android_app", "واتساب"))
 
+    def test_his_pairing_sentence_goes_to_the_phone_and_never_to_the_tv(self):
+        """The live bug: «اربط بالتلفون» was answered by the television's timeout line."""
+        answer = self.say("اربط بالتلفون")
+
+        self.assertEqual(self.phone.calls[0][0], "android_pair")
+        self.assertEqual(self.tv.calls, [])
+        self.assertNotIn("التلفزيون نايم", answer["reply"])
+
+    def test_both_devices_named_goes_to_the_one_attached_to_the_verb(self):
+        self.say("اربط الموبايل على التلفزيون")
+        self.assertEqual(self.phone.calls[0][0], "android_pair")
+        self.assertEqual(self.tv.calls, [])
+
+    def test_a_bare_pairing_verb_asks_which_device(self):
+        answer = self.say("اربط")
+
+        self.assertEqual(self.phone.calls, [])
+        self.assertEqual(self.tv.calls, [])
+        self.assertIn("التلفزيون", answer["reply"])
+        self.assertIn("الموبايل", answer["reply"])
+
+    def test_the_battery_settings_sentence_is_a_change(self):
+        """It used to be answered with the battery level, because reading was all there was."""
+        self.say("غير اعدادات البطاريه في التلفون وخلي الشاشه متقفلش")
+        self.assertEqual(self.phone.calls[0][0], "android_stay_awake")
+
+    def test_the_search_sentence_searches_instead_of_only_screenshotting(self):
+        self.say("افتح البحث واكتب بلانت سيل وهات صوره وافتحها على التلفون")
+        self.assertEqual(self.phone.calls[0][0], "android_search")
+        self.assertIn("بلانت سيل", self.phone.calls[0][1])
+
     def test_a_tap_sentence_carries_the_points(self):
         self.say("دوس على الموبايل عند 500 800")
         self.assertEqual(self.phone.calls[0][:2], ("android_input", "tap 500 800"))

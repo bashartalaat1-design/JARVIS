@@ -182,6 +182,12 @@ ACTION_TIERS: dict[str, ActionTier] = {
     "android.files": ActionTier.AUTO,
     "android.record": ActionTier.AUTO,
     "android.clipboard": ActionTier.AUTO,
+    # Settings on his own phone, visible on it and reversible by saying the opposite.
+    "android.stay_awake": ActionTier.AUTO,
+    "android.doze_whitelist": ActionTier.AUTO,
+    "android.screen_timeout": ActionTier.AUTO,
+    "android.search": ActionTier.AUTO,
+    "android.open_url": ActionTier.AUTO,
     # Installing and uninstalling change what is on the phone and are not undone by a
     # tap: one explicit yes, bound to the exact package or file, before it runs.
     "android.app_manage": ActionTier.CONFIRM,

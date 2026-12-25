@@ -133,6 +133,11 @@ TOOL_PERMISSION: dict[str, str] = {
     "android_files": "android.files",
     "android_record": "android.record",
     "android_clipboard": "android.clipboard",
+    "android_stay_awake": "android.stay_awake",
+    "android_doze_whitelist": "android.doze_whitelist",
+    "android_screen_timeout": "android.screen_timeout",
+    "android_search": "android.search",
+    "android_open_url": "android.open_url",
 }
 
 # Dispatcher statuses that mean the step really happened on the machine. An

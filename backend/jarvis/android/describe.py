@@ -159,6 +159,38 @@ def describe(result: dict[str, Any], *, arabic: bool = True) -> str:
     detail = _detail(result)
 
     if status != "ok":
+        # Some results already carry the sentence that was built from what happened
+        # (the three settings, the search that could not open). Use it, then the
+        # generic reason line for everything else.
+        own = str(detail.get("sentence") or "")
+        if action in {"android.search", "android.open_url"} and own:
+            return own
+        if action == "android.stay_awake":
+            steps = detail.get("steps") or []
+            names = {
+                "stayon": ("الشاشة تفضل شغالة وانت شاحن", "the screen stays on while charging"),
+                "doze": ("التطبيق مش هيتوقف في الـDoze", "the app is out of Doze"),
+                "screen_timeout": ("مهلة قفل الشاشة", "the screen-off timeout"),
+            }
+            minutes = detail.get("screen_timeout_minutes")
+            failed = [step for step in steps if not step.get("ok")]
+            if arabic:
+                line = "، و".join(names[str(step.get("step"))][0] for step in steps if step.get("ok"))
+                line = (f"اتظبط: {line}." if line else "")
+                if minutes:
+                    line += f" مهلة الشاشة على الموبايل دلوقتي {minutes} دقيقة (اتأكدت من الإعداد نفسه)."
+                for step in failed:
+                    name = names.get(str(step.get("step")), ("الخطوة", ""))[0]
+                    line += f" {name} ماحصلش: {step.get('detail') or step.get('reason') or 'خطأ من adb'}."
+                return line.strip() or _reason_line(result, arabic)
+            line = ", ".join(names[str(step.get("step"))][1] for step in steps if step.get("ok"))
+            line = (f"Done: {line}." if line else "")
+            if minutes:
+                line += f" The screen-off timeout is now {minutes} minutes (read back)."
+            for step in failed:
+                name = names.get(str(step.get("step")), ("", "step"))[1]
+                line += f" {name} did not happen: {step.get('detail') or step.get('reason') or 'adb error'}."
+            return line.strip() or _reason_line(result, arabic)
         line = _reason_line(result, arabic)
         if action == "android.status" and detail.get("needs_connect_port"):
             tried = detail.get("tried_ports") or []
@@ -271,6 +303,64 @@ def describe(result: dict[str, Any], *, arabic: bool = True) -> str:
 
     if action == "android.settings":
         return _describe_setting(detail, arabic)
+
+    if action == "android.stay_awake":
+        steps = detail.get("steps") or []
+        off = bool(detail.get("off"))
+        minutes = detail.get("screen_timeout_minutes")
+        names_ar = {
+            "stayon": "الشاشة تفضل شغالة وانت شاحن",
+            "doze": "التطبيق مش هيتوقف في الـDoze",
+            "screen_timeout": "مهلة قفل الشاشة",
+        }
+        names_en = {
+            "stayon": "the screen stays on while charging",
+            "doze": "the app is out of Doze",
+            "screen_timeout": "the screen-off timeout",
+        }
+        if off:
+            return ("قفلت الإبقاء على الشاشة: الموبايل هيرجع يقفل شاشته عادي."
+                    if arabic else "Turned stay-awake off; the phone locks its screen as usual.")
+        names = names_ar if arabic else names_en
+        done = [names.get(str(step.get("step")), "") for step in steps if step.get("ok")]
+        done = [item for item in done if item]
+        failed = [step for step in steps if not step.get("ok")]
+        if arabic:
+            line = ("اتظبط: " + "، و".join(done) + ".") if done else ""
+            if minutes:
+                line += f" مهلة الشاشة على الموبايل دلوقتي {minutes} دقيقة (اتأكدت من الإعداد نفسه)."
+            for step in failed:
+                name = names_ar.get(str(step.get("step")), str(step.get("step")))
+                line += f" {name} ماحصلش: {step.get('detail') or step.get('reason') or 'خطأ من adb'}."
+            return line.strip() or "مفيش أي تغيير اتنفذ."
+        line = ("Done: " + ", ".join(done) + ".") if done else ""
+        if minutes:
+            line += f" The screen-off timeout on the phone is now {minutes} minutes (read back)."
+        for step in failed:
+            name = names_en.get(str(step.get("step")), str(step.get("step")))
+            line += f" {name} did not happen: {step.get('detail') or step.get('reason') or 'adb error'}."
+        return line.strip() or "Nothing changed."
+
+    if action == "android.doze_whitelist":
+        package = str(detail.get("package") or "")
+        if detail.get("whitelisted"):
+            return (f"خرجت {package} من Doze: هيفضل شغال والشاشة مقفولة."
+                    if arabic else f"{package} is out of Doze and keeps running with the screen off.")
+        return (f"رجّعت {package} لـDoze." if arabic else f"{package} is back in Doze.")
+
+    if action == "android.screen_timeout":
+        minutes = detail.get("minutes")
+        return (f"مهلة قفل الشاشة بقت {minutes} دقيقة." if arabic
+                else f"The screen-off timeout is now {minutes} minutes.")
+
+    if action in {"android.search", "android.open_url"}:
+        sentence = str(detail.get("sentence") or "")
+        if sentence:
+            return sentence
+        url = str(detail.get("url") or "")
+        handler = str(detail.get("handler") or "")
+        where = f" في {handler}" if handler else ""
+        return (f"فتحت {url}{where}." if arabic else f"Opened {url}{where}.")
 
     if action == "android.browser":
         query = str(detail.get("query") or "")

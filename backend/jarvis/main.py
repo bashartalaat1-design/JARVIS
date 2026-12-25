@@ -88,6 +88,7 @@ from jarvis.intelligence.steps import (
     steps_from_turn,
 )
 from jarvis.android import describe as describe_phone
+from jarvis.devices import route_device, which_device_question
 from jarvis.android import intents as phone_intents
 from jarvis.android import service as phone_service
 from jarvis.tv import describe as describe_tv
@@ -2612,11 +2613,23 @@ def chat(payload: ChatRequest) -> dict[str, object]:
             memory.add(payload.conversation_id, "assistant", reply)
             return _answer(reply, {"status": "cancelled", "tool": "documents"})
 
-    # His television and his phone, in his own sentences. The parser needs the word
-    # "التلفزيون" or "الموبايل" in the sentence, so "افتح يوتيوب" is still the laptop
-    # and "افتح يوتيوب على التلفزيون" is the TV; both are answered in code, before
-    # the model and before the PC app launcher can claim them.
-    device = tv_intents.parse(message) or phone_intents.parse(message)
+    # His television and his phone, in his own sentences. The device word decides
+    # before either parser is asked, so a sentence that names the phone can never be
+    # answered by the TV parser just because it ran first. "افتح يوتيوب" names no
+    # device and stays the laptop's; "افتح يوتيوب على التلفزيون" is the TV.
+    device_choice = route_device(message)
+    if device_choice == "ask":
+        reply = which_device_question(is_arabic(message))
+        memory.add(payload.conversation_id, "assistant", reply)
+        audit.record("chat_device_intent", {"tool": "", "matched": "which_device"})
+        return _answer(reply, {"status": "refused", "tool": "device",
+                               "reason": "which_device", "detail": {}})
+    if device_choice == "phone":
+        device = phone_intents.parse(message)
+    elif device_choice == "tv":
+        device = tv_intents.parse(message)
+    else:
+        device = None
     if device is not None:
         audit.record(
             "chat_device_intent",

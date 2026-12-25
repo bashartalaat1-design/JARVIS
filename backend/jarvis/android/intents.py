@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 
 from jarvis.android.adb import normalise_key
+from jarvis.devices.arabic import device_of
 from jarvis.desktop.intents import Normalized
 
 ANDROID_STATUS = "android_status"
@@ -29,24 +30,34 @@ ANDROID_WHATSAPP = "android_whatsapp"
 ANDROID_FILES = "android_files"
 ANDROID_RECORD = "android_record"
 ANDROID_CLIPBOARD = "android_clipboard"
+ANDROID_STAY_AWAKE = "android_stay_awake"
+ANDROID_DOZE_WHITELIST = "android_doze_whitelist"
+ANDROID_SCREEN_TIMEOUT = "android_screen_timeout"
+ANDROID_SEARCH = "android_search"
+ANDROID_OPEN_URL = "android_open_url"
 
+# The words that make a sentence about the phone. «تلفون» without the ي and «هاتف»
+# and «جوال» are here because he says all three, and a marker that misses one sends
+# the sentence to the model - which is how «اربط بالتلفون» reached the television.
 PHONE_MARKER = re.compile(
-    r"(?:الموبايل|موبايل|الموبايلات|التليفون|تليفون|الفون|فون|phone|android|اندرويد|أندرويد)",
+    r"(?:الموبايل|موبايل|الموبايلات|التليفون|تليفون|تلفون|التلفون|الهاتف|هاتف|"
+    r"الجوال|جوال|الفون|فون|phone|android|اندرويد|أندرويد|ريلمي|realme|سامسونج|"
+    r"samsung|شاومي|xiaomi|redmi|بوكو|poco)",
     re.IGNORECASE,
 )
 
 _PAIR = re.compile(
-    r"(?:اربط|اربطلي|اقرن|pair)\s*(?:ال)?(?:موبايل|تليفون|فون|phone|android)"
+    r"(?:اربط|اربطلي|اقرن|pair)\s*(?:ب|بـ|مع)?\s*(?:ال)?(?:موبايل|تليفون|تلفون|هاتف|جوال|فون|phone|android)"
     r"(?:\s+(?P<host>\d{1,3}(?:\.\d{1,3}){3})\s+(?P<port>\d{2,5})\s+(?P<code>\d{6}))?",
     re.IGNORECASE,
 )
 _CONNECT = re.compile(
-    r"(?:وصل|اوصل|اتوصل|اتصل|connect)\s*(?:ال)?(?:موبايل|تليفون|فون|phone|android)\s*"
+    r"(?:وصل|اوصل|اتوصل|اتصل|connect)\s*(?:ال)?(?:موبايل|تليفون|تلفون|هاتف|جوال|فون|phone|android)\s*"
     r"(?:علي|على|في|ب|علي\s+بورت|port)?\s*(?P<port>\d{2,5})",
     re.IGNORECASE,
 )
 _STATUS = re.compile(
-    r"(?:حاله|حالة|status|اخبار)\s*(?:ال)?(?:موبايل|تليفون|فون|phone|android)"
+    r"(?:حاله|حالة|status|اخبار)\s*(?:ال)?(?:موبايل|تليفون|تلفون|هاتف|جوال|فون|phone|android)"
     r"|(?:ال)?(?:موبايل|تليفون|phone)\s*(?:متوصل|موصول|واصل|شغال|فين|موجود|connected)",
     re.IGNORECASE,
 )
@@ -67,7 +78,7 @@ _NOTIFICATIONS = re.compile(
 )
 _APP = re.compile(
     r"(?:افتح|شغل|open|launch)\s+(?:لي\s+)?(?:ال)?(?:تطبيق|ابليكيشن|app)?\s*"
-    r"(?P<app>.+?)\s*(?:علي|على|في|on)\s*(?:ال)?(?:موبايل|تليفون|فون|phone|android)",
+    r"(?P<app>.+?)\s*(?:علي|على|في|on)\s*(?:ال)?(?:موبايل|تليفون|تلفون|هاتف|جوال|فون|phone|android)",
     re.IGNORECASE,
 )
 _TYPE = re.compile(
@@ -101,6 +112,28 @@ _KEY = re.compile(
 # tool it maps to, and how to build that tool's argument from the match. They all
 # still need the phone word in the sentence, which is checked before this table.
 _WIDE: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    # He asked to change the battery settings and was answered with the battery
+    # level, because reading was the only phone tool there was. These come before
+    # the reading rule, so "غير إعدادات البطارية" can never be read as a question.
+    (re.compile(
+        r"(?:غير|غيّر|عدل|عدّل|اظبط|اضبط|ظبط)\s+(?:ال)?(?:اعدادات|إعدادات|setting|settings)?\s*"
+        r"(?:ال)?(?:بطاريه|بطارية|battery)"
+        r"|(?:خلي|خلى|سيب)\s+(?:ال)?(?:شاشه|شاشة)\s*(?:ال)?(?:موبايل|تليفون|فون|phone)?\s*"
+        r"(?:مش\s*)?(?:تقفل|بتقفل|تنام|تطفي|بتطفي)",
+        re.IGNORECASE), ANDROID_STAY_AWAKE, "keep"),
+    (re.compile(r"(?:مهله|مهلة|مدة|مده|timeout)\s*(?:ال)?(?:شاشه|شاشة)\s*(?P<x>\d{1,2})",
+                re.IGNORECASE), ANDROID_SCREEN_TIMEOUT, "{x}"),
+    (re.compile(r"(?:شيل|اخرج)\s+(?P<x>[A-Za-z][\w.]*)\s+(?:من|from)\s*(?:ال)?doze",
+                re.IGNORECASE), ANDROID_DOZE_WHITELIST, "{x}"),
+    (re.compile(r"(?:افتح|open)\s+(?:ال)?(?:رابط|لينك|link|url)\s+(?P<x>https?://\S+)",
+                re.IGNORECASE), ANDROID_OPEN_URL, "{x}"),
+    (re.compile(r"(?:افتح\s+)?(?:ال)?(?:بحث|بحث|google)\s*(?:و)?\s*(?:اكتب|دور|ابحث|search)\s*"
+                r"(?:عن|علي|على|for)?\s*(?P<x>.+?)\s*"
+                r"(?:علي|على|في|on)?\s*(?:ال)?(?:موبايل|تليفون|تلفون|فون|phone)\s*$",
+                re.IGNORECASE), ANDROID_SEARCH, "{x}"),
+    (re.compile(r"(?:دور|ابحث|search)\s+(?:علي|على|عن|for)?\s*(?P<x>.+?)\s*"
+                r"(?:في|علي|على|in)?\s*(?:ال)?(?:موبايل|تليفون|فون|phone)\s*$",
+                re.IGNORECASE), ANDROID_SEARCH, "{x}"),
     (re.compile(r"(?:سطب|نصب|install)\s+(?P<x>\S+\.apk)", re.IGNORECASE),
      ANDROID_APP_MANAGE, "install {x}"),
     (re.compile(r"(?:شيل|امسح|uninstall)\s+(?:تطبيق\s+)?(?P<x>[^\s]+)\s+"
@@ -130,6 +163,10 @@ _WIDE: tuple[tuple[re.Pattern[str], str, str], ...] = (
                 r"(?P<radio>واي\s*فاي|wifi|بلوتوث|bluetooth|وضع\s+الطيران|airplane)\s*"
                 r"(?:في|علي|على|in|on)?\s*(?:ال)?(?:موبايل|تليفون|فون|phone)",
                 re.IGNORECASE), ANDROID_SETTINGS, ""),
+    (re.compile(r"(?:افتح\s+)?(?:ال)?(?:بحث|بحث|google)\s*(?:و)?\s*(?:اكتب|دور|ابحث|search)\s*"
+                r"(?:عن|علي|على|for)?\s*(?P<x>.+?)\s*"
+                r"(?:علي|على|في|on)?\s*(?:ال)?(?:موبايل|تليفون|تلفون|فون|phone)\s*$",
+                re.IGNORECASE), ANDROID_SEARCH, "{x}"),
     (re.compile(r"(?:دور|ابحث|search)\s+(?:علي|على|عن|for)?\s*(?P<x>.+?)\s*"
                 r"(?:في|علي|على|in)?\s*(?:متصفح|browser)\s*(?:ال)?"
                 r"(?:موبايل|تليفون|فون|phone)", re.IGNORECASE), ANDROID_BROWSER, "{x}"),
@@ -186,10 +223,41 @@ _NOT_AN_APP: tuple[str, ...] = (
     "الموسيقي", "الموسيقى", "موسيقى", "الاغنيه", "الأغنية", "music",
 )
 _SETTINGS_HEAD: tuple[str, ...] = ("شاشه", "شاشة", "اعدادات", "إعدادات", "settings")
+_SEARCH_WORDS: tuple[str, ...] = ("بحث", "ابحث", "دور", "صور", "صوره", "صورة", "هات")
+_LINK_WORDS: tuple[str, ...] = ("رابط", "لينك", "link", "url", "http")
+
+# The tail of "دور على كذا وهات صوره" is not part of the topic.
+_QUERY_TAIL = re.compile(
+    r"\s*(?:و\s*)?(?:هات|جيب|وريني|و?افتحها|و?افتحه|صورلي|و?صور|و?صوره|و?صورة)\b.*$",
+    re.IGNORECASE,
+)
+_KIND_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("images", ("صور", "صوره", "صورة", "images", "image")),
+    ("youtube", ("يوتيوب", "youtube", "فيديو")),
+    ("maps", ("خرايط", "خرائط", "maps")),
+    ("play", ("بلاي ستور", "play store")),
+)
+
+
+def _search_argument(value: str) -> str:
+    """`images بلانت سيل` - the kind first, then the words he said."""
+    text = _clean(value)
+    kind = "web"
+    for name, words in _KIND_WORDS:
+        if any(word in text for word in words):
+            kind = name
+            break
+    topic = _QUERY_TAIL.sub("", text)
+    topic = re.sub(r"^(?:ال)?(?:صوره|صورة|صور|فيديو|نتايج|نتائج)\s+", "", topic).strip()
+    return f"{kind} {topic}".strip()
 
 
 def _is_phone(text: str) -> bool:
-    return PHONE_MARKER.search(text) is not None
+    """The word decides, and the folded word list is the source of truth for it."""
+    if PHONE_MARKER.search(text) is not None:
+        return True
+    status, _matches = device_of(text)
+    return status in ("phone", "both")
 
 
 def _clean(value: str) -> str:
@@ -219,7 +287,15 @@ def parse(text: str) -> PhoneIntent | None:
         # A radio, a settings screen or the clipboard is not an app name: the rules
         # below own those words, and this one would otherwise open a "واي فاي" app.
         head = app.split(" ")[0] if app else ""
-        if (app and app not in _NOT_AN_APP and head not in _SETTINGS_HEAD):
+        # A search sentence is not an app name: "افتح البحث واكتب بلانت سيل" would
+        # otherwise open an app called "البحث واكتب بلانت سيل".
+        looks_like_search = (
+            any(word in app for word in _SEARCH_WORDS)
+            or any(word in app for word in _LINK_WORDS)
+            or len(app.split()) > 6
+        )
+        if (app and app not in _NOT_AN_APP and head not in _SETTINGS_HEAD
+                and not looks_like_search):
             return PhoneIntent(ANDROID_APP, app, matched="app")
 
     for pattern, tool, template in _WIDE:
@@ -243,6 +319,18 @@ def parse(text: str) -> PhoneIntent | None:
             who = _clean(normalized.group(match, "who"))
             message = _clean(normalized.group(match, "msg")) if "msg" in match.groupdict() else ""
             return PhoneIntent(ANDROID_WHATSAPP, who, text=message, matched="whatsapp")
+        if tool == ANDROID_SEARCH:
+            if "متصفح" in flat or "browser" in flat:
+                # "دور ... في متصفح الموبايل" is the browser rule's sentence, and the
+                # browser capability already does search-and-show.
+                continue
+            value = _clean(normalized.group(match, "x"))
+            if not value:
+                continue
+            return PhoneIntent(ANDROID_SEARCH, _search_argument(value), matched="search")
+        if tool == ANDROID_DOZE_WHITELIST:
+            value = _clean(normalized.group(match, "x"))
+            return PhoneIntent(ANDROID_DOZE_WHITELIST, value, matched="doze")
         if tool == ANDROID_CLIPBOARD and template.startswith("write"):
             words = _clean(normalized.group(match, "x"))
             return PhoneIntent(ANDROID_CLIPBOARD, "write", text=words, matched="clipboard")

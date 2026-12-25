@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from jarvis.android import actions as phone_actions
-from jarvis.android import adb
+from jarvis.android import adb, app_index, browse
 from jarvis.core.config import settings
 
 # Common apps, as a hint only: every package here is checked against what the phone
@@ -119,6 +119,63 @@ def _result(status: str, action: str, *, reason: str = "", message: str = "",
 
 def _fold(text: str) -> str:
     return " ".join(str(text or "").strip().lower().split())
+
+
+
+# The phone app JARVIS keeps awake and out of Doze. It is the companion app that
+# holds the wireless debugging connection, so it is the one that must not be killed
+# while the screen is off. Overridable without touching the code.
+PHONE_APP_PACKAGE = os.environ.get("JARVIS_PHONE_PACKAGE", "com.omniadb.host").strip() or "com.omniadb.host"
+MAX_SCREEN_TIMEOUT_MS = 30 * 60 * 1000
+
+
+class _Shell:
+    """The fields app_index and browse read off an adb answer."""
+
+    __slots__ = ("ok", "stdout", "stderr", "reason", "detail")
+
+    def __init__(self, ok: bool, stdout: str = "", stderr: str = "",
+                 reason: str = "", detail: str = "") -> None:
+        self.ok = ok
+        self.stdout = stdout
+        self.stderr = stderr
+        self.reason = reason
+        self.detail = detail
+
+
+class _PhoneShell:
+    """``AdbClient`` in the ``.shell(serial, *args)`` shape the two new modules speak.
+
+    They were written against their own client, so this is the only place that
+    translates: one named serial, an exception turned into a result, and binary
+    output for a screenshot.
+    """
+
+    def __init__(self, client: adb.AdbClient) -> None:
+        self.client = client
+
+    def shell(self, serial: str, *args: str, timeout: float | None = None) -> _Shell:
+        if serial:
+            self.client.serial = serial
+        try:
+            return _Shell(True, self.client._shell(list(args), timeout=timeout), "")
+        except adb.AdbError as exc:
+            return _Shell(False, "", exc.message, reason=exc.reason, detail=exc.message)
+
+    def exec_out(self, serial: str, *args: str, timeout: float | None = None):
+        if serial:
+            self.client.serial = serial
+        prefix = ["-s", serial] if serial else []
+        try:
+            code, data, err = self.client.run(
+                [*prefix, "exec-out", *args], timeout=timeout or 30.0, binary=True
+            )
+        except adb.AdbError as exc:
+            return b"", _Shell(False, "", exc.message, reason=exc.reason, detail=exc.message)
+        if code != 0 or not isinstance(data, (bytes, bytearray)):
+            text = str(err or "screencap failed")
+            return b"", _Shell(False, "", text, reason="screencap_failed", detail=text)
+        return bytes(data), _Shell(True)
 
 
 class PhoneStore:
@@ -330,10 +387,11 @@ class PhoneService:
 
     # -- apps -------------------------------------------------------------
     def open_app(self, name: str) -> dict[str, Any]:
-        wanted = _fold(name)
+        """Open an app by the name he says, through the catalog built from his phone."""
+        wanted = str(name or "").strip()
         if not wanted:
             return _result("refused", "android.app", reason="invalid_argument",
-                           message="Which app?")
+                           message="أفتح أنهي تطبيق؟")
         client = self._ready()
         if isinstance(client, dict):
             return client
@@ -342,29 +400,47 @@ class PhoneService:
         except adb.AdbError as exc:
             return self._error("android.app", exc)
 
-        package = self._resolve_package(wanted, packages)
-        if package is None:
-            close = [item for item in packages
-                     if any(part and part in item for part in wanted.split())][:6]
-            if not close:
-                # Nothing looked like it: name a few of the packages the phone does
-                # have, so the next sentence can be one of them.
-                close = sorted(packages)[:6]
+        resolution = app_index.resolve(wanted, packages)
+        if resolution.status != "ok":
+            installed: list[str] = []
+            try:
+                installed = client.third_party_packages()
+            except adb.AdbError:
+                installed = []
+            sentence = app_index.describe(resolution, installed)
             return _result(
-                "failed", "android.app", reason="not_found",
-                message=f"No app called \"{name}\" on the phone.",
-                detail={"close": close, "installed": len(packages)},
+                "failed", "android.app", reason=resolution.status,
+                message=sentence,
+                detail={
+                    **resolution.public(),
+                    "close": [app_index.label_for(item) for item in installed[:6]],
+                    "installed": len(installed),
+                    "sentence": sentence,
+                },
             )
-        try:
-            output = client.launch_package(package)
-        except adb.AdbError as exc:
-            return self._error("android.app", exc)
-        if "No activities found" in output or "monkey aborted" in output.lower():
-            return _result("failed", "android.app", reason="not_launchable",
-                           message=f"{package} is installed but has no launcher screen.",
-                           detail={"package": package})
-        self._record("phone_app", {"package": package})
-        return _result("ok", "android.app", detail={"package": package, "name": name})
+
+        launched = app_index.launch(_PhoneShell(client), client.serial, resolution.package)
+        if not launched.ok:
+            return _result(
+                "failed", "android.app", reason="not_launchable",
+                message=f"{resolution.label} ({resolution.package}) متسطب بس مش عارف أفتحه: {launched.detail}".strip(),
+                detail={"package": resolution.package, "how": launched.method},
+            )
+        self._record("phone_app", {"package": resolution.package, "how": launched.method,
+                                   "named": resolution.how})
+        return _result("ok", "android.app", detail={
+            "package": resolution.package,
+            "name": resolution.label,
+            "how": launched.method,
+            "component": launched.component,
+            "named": resolution.how,
+        })
+
+    @staticmethod
+    def _package_for(name: str, packages: list[str]) -> str | None:
+        """The catalog the open path uses, so «اقفل واتساب» resolves the same way."""
+        resolution = app_index.resolve(name, packages)
+        return resolution.package if resolution.status == "ok" else None
 
     @staticmethod
     def _resolve_package(wanted: str, packages: list[str]) -> str | None:
@@ -518,7 +594,7 @@ class PhoneService:
             if verb in {"open", "افتح", "شغل"}:
                 return self.open_app(rest or text)
             if verb in {"stop", "اقفل", "force-stop", "forcestop"}:
-                package = self._resolve_package(_fold(rest), client.installed_packages())
+                package = self._package_for(rest, client.installed_packages())
                 if not package:
                     return _result("failed", "android.app_manage", reason="not_found",
                                    message=f"No app called {rest} on the phone.")
@@ -532,7 +608,9 @@ class PhoneService:
             if verb in {"uninstall", "امسح", "شيل"}:
                 wanted = _fold(rest)
                 installed = client.installed_packages()
-                package = wanted if wanted in installed else self._resolve_package(wanted, installed)
+                package = self._package_for(rest, installed) or (
+                    wanted if wanted in installed else None
+                )
                 if not package:
                     return _result("failed", "android.app_manage", reason="not_found",
                                    message=f"No app called {rest} on the phone.")
@@ -598,17 +676,195 @@ class PhoneService:
 
     # -- browser, dial, whatsapp ------------------------------------------
     def browser(self, target: str) -> dict[str, Any]:
+        """Open a link, or run a search, in the phone's browser - and show it.
+
+        A search is a URL: nothing is typed into a search box, so Arabic and RTL
+        cannot break it, and the reply can name the address that was opened.
+        """
         client = self._ready()
         if isinstance(client, dict):
             return client
+        text = " ".join(str(target or "").split())
+        if not text:
+            return _result("refused", "android.browser", reason="invalid_argument",
+                           message="أدور على إيه؟")
+        directory = Path(settings.data_dir) / "screenshots"
         try:
-            answer = phone_actions.open_browser(client, target)
-        except phone_actions.CapabilityFailed as exc:
-            return _result("failed", "android.browser", reason=exc.reason, message=exc.message)
+            if browse.is_openable(text):
+                opened = browse.open_url(_PhoneShell(client), client.serial, text)
+                report = browse.SearchReport(query=text, kind="web", url=text, opened=opened)
+            else:
+                report = browse.search_and_show(
+                    _PhoneShell(client), client.serial, text, kind="web", folder=directory
+                )
         except adb.AdbError as exc:
             return self._error("android.browser", exc)
-        self._record("phone_browser", {"chars": len(str(target or ""))})
-        return _result("ok", "android.browser", detail=answer)
+        if not report.opened.ok:
+            return _result("failed", "android.browser", reason="open_failed",
+                           message=browse.describe(report), detail=report.public())
+        self._record("phone_browser", {"chars": len(text), "url": report.url})
+        shot = report.shot
+        return _result("ok", "android.browser", detail={
+            "query": "" if text.startswith("http") else text,
+            "url": report.url,
+            "handler": report.opened.handler,
+            "screenshot": shot.path if shot and shot.ok else "",
+            "width": shot.width if shot else 0,
+            "height": shot.height if shot else 0,
+            "sentence": browse.describe(report),
+        })
+
+    # -- battery, screen and Doze -----------------------------------------
+    def stay_awake(self, argument: str = "") -> dict[str, Any]:
+        """Keep the phone awake and reachable: stayon, Doze whitelist, screen timeout.
+
+        He asked to change the battery settings and was answered with the battery
+        level, because the only phone tool that existed could read. This one writes.
+        """
+        client = self._ready()
+        if isinstance(client, dict):
+            return client
+        mode = " ".join(str(argument or "").split()).lower()
+        off = mode in {"off", "false", "اقفل", "اوقف"}
+        steps: list[dict[str, Any]] = []
+
+        commands: list[tuple[str, list[str]]] = [
+            ("stayon", ["svc", "power", "stayon", "false" if off else "true"]),
+        ]
+        if not off:
+            commands.append(
+                ("doze", ["dumpsys", "deviceidle", "whitelist", f"+{PHONE_APP_PACKAGE}"])
+            )
+            commands.append(
+                ("screen_timeout",
+                 ["settings", "put", "system", "screen_off_timeout", str(MAX_SCREEN_TIMEOUT_MS)])
+            )
+        for name, args in commands:
+            try:
+                client._shell(args, timeout=15.0)
+                steps.append({"step": name, "ok": True})
+            except adb.AdbError as exc:
+                steps.append({"step": name, "ok": False, "reason": exc.reason,
+                              "detail": exc.message[:160]})
+
+        minutes: int | None = None
+        try:
+            text = client._shell(["settings", "get", "system", "screen_off_timeout"], timeout=10.0)
+            digits = "".join(ch for ch in text if ch.isdigit())
+            if digits:
+                minutes = round(int(digits) / 60000)
+        except adb.AdbError:
+            minutes = None
+
+        ok = all(step["ok"] for step in steps)
+        self._record("phone_stay_awake", {"ok": ok, "off": off})
+        return _result("ok" if ok else "failed", "android.stay_awake", detail={
+            "steps": steps,
+            "off": off,
+            "package": "" if off else PHONE_APP_PACKAGE,
+            "screen_timeout_minutes": minutes,
+        })
+
+    def doze_whitelist(self, argument: str = "") -> dict[str, Any]:
+        """Take one app out of Doze, so it keeps working with the screen off."""
+        client = self._ready()
+        if isinstance(client, dict):
+            return client
+        words = " ".join(str(argument or "").split())
+        remove = words.lower() in {"off", "remove", "شيل", "الغي"}
+        package = words if words and not remove else PHONE_APP_PACKAGE
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_.]*$", package or ""):
+            return _result("refused", "android.doze_whitelist", reason="invalid_argument",
+                           message="اسم الباكدج مش صح.")
+        sign = "-" if remove else "+"
+        try:
+            client._shell(["dumpsys", "deviceidle", "whitelist", f"{sign}{package}"], timeout=15.0)
+        except adb.AdbError as exc:
+            return self._error("android.doze_whitelist", exc)
+        self._record("phone_doze", {"package": package, "remove": remove})
+        return _result("ok", "android.doze_whitelist", detail={
+            "package": package, "whitelisted": not remove})
+
+    def screen_timeout(self, argument: str = "") -> dict[str, Any]:
+        """The screen-off timeout, in minutes, clamped to what Android will take."""
+        client = self._ready()
+        if isinstance(client, dict):
+            return client
+        numbers = [int(item) for item in re.findall(r"\d+", str(argument or ""))]
+        if not numbers:
+            return _result("refused", "android.screen_timeout", reason="invalid_argument",
+                           message="كام دقيقة؟")
+        minutes = max(1, min(30, numbers[0]))
+        try:
+            client._shell(
+                ["settings", "put", "system", "screen_off_timeout", str(minutes * 60000)],
+                timeout=15.0,
+            )
+        except adb.AdbError as exc:
+            return self._error("android.screen_timeout", exc)
+        self._record("phone_screen_timeout", {"minutes": minutes})
+        return _result("ok", "android.screen_timeout", detail={"minutes": minutes})
+
+    # -- search and links --------------------------------------------------
+    def search(self, argument: str = "") -> dict[str, Any]:
+        """Search on the phone by opening the URL, then show the page."""
+        client = self._ready()
+        if isinstance(client, dict):
+            return client
+        raw = " ".join(str(argument or "").split())
+        kind = "web"
+        lowered = raw.lower()
+        for candidate in browse.SEARCH_KINDS:
+            if lowered.startswith(candidate + " "):
+                kind = candidate
+                raw = raw[len(candidate):].strip()
+                break
+        if not raw:
+            return _result("refused", "android.search", reason="invalid_argument",
+                           message="أدور على إيه؟")
+        directory = Path(settings.data_dir) / "screenshots"
+        try:
+            report = browse.search_and_show(
+                _PhoneShell(client), client.serial, raw, kind=kind, folder=directory
+            )
+        except adb.AdbError as exc:
+            return self._error("android.search", exc)
+        if not report.opened.ok:
+            return _result("failed", "android.search", reason="open_failed",
+                           message=browse.describe(report), detail=report.public())
+        shot = report.shot
+        self._record("phone_search", {"kind": kind, "url": report.url})
+        return _result("ok", "android.search", detail={
+            "query": raw,
+            "kind": kind,
+            "url": report.url,
+            "handler": report.opened.handler,
+            "screenshot": shot.path if shot and shot.ok else "",
+            "width": shot.width if shot else 0,
+            "height": shot.height if shot else 0,
+            "sentence": browse.describe(report),
+        })
+
+    def open_url(self, argument: str = "") -> dict[str, Any]:
+        """Open one link on the phone and say which app took it."""
+        client = self._ready()
+        if isinstance(client, dict):
+            return client
+        url = " ".join(str(argument or "").split())
+        if not browse.is_openable(url):
+            return _result("refused", "android.open_url", reason="invalid_argument",
+                           message="الرابط لازم يبدأ بـhttp أو https.")
+        try:
+            opened = browse.open_url(_PhoneShell(client), client.serial, url)
+        except adb.AdbError as exc:
+            return self._error("android.open_url", exc)
+        if not opened.ok:
+            return _result("failed", "android.open_url", reason="open_failed",
+                           message=opened.detail or "الرابط مااتفتحش.",
+                           detail=opened.public())
+        self._record("phone_open_url", {"url": url})
+        return _result("ok", "android.open_url", detail={
+            "url": url, "handler": opened.handler})
 
     def dial(self, number: str) -> dict[str, Any]:
         client = self._ready()
@@ -795,6 +1051,8 @@ PHONE_TOOLS: tuple[str, ...] = (
     "android_input", "android_screenshot", "android_read",
     "android_app_manage", "android_settings", "android_browser", "android_dial",
     "android_whatsapp", "android_files", "android_record", "android_clipboard",
+    "android_stay_awake", "android_doze_whitelist", "android_screen_timeout",
+    "android_search", "android_open_url",
 )
 
 
@@ -856,4 +1114,14 @@ def run_tool(service: "PhoneService", tool: str, argument: str = "", text: str =
         return service.record(value)
     if tool == "android_clipboard":
         return service.clipboard(value, words)
+    if tool == "android_stay_awake":
+        return service.stay_awake(value)
+    if tool == "android_doze_whitelist":
+        return service.doze_whitelist(value)
+    if tool == "android_screen_timeout":
+        return service.screen_timeout(value)
+    if tool == "android_search":
+        return service.search(value or words)
+    if tool == "android_open_url":
+        return service.open_url(value or words)
     return _result("refused", tool, reason="unknown_tool", message="That phone tool does not exist.")

@@ -241,6 +241,19 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec("android_files", "android.files", "files both ways", "push C:\a.pdf, pull /sdcard/DCIM/a.jpg, list"),
     ToolSpec("android_record", "android.record", "record the phone screen, then pull the video", "start 30, stop"),
     ToolSpec("android_clipboard", "android.clipboard", "the phone clipboard (Android 10+ blocks it: says so)", "read, write words"),
+    # These change settings, so their line says so: the model answered a "change the
+    # battery settings" request with the battery level while reading was all it had.
+    ToolSpec("android_stay_awake", "android.stay_awake",
+             "CHANGES phone settings: screen on while charging, app out of Doze, screen-off timeout",
+             "keep, off"),
+    ToolSpec("android_doze_whitelist", "android.doze_whitelist",
+             "CHANGES a phone setting: one app out of Doze so it keeps running", "com.omniadb.host"),
+    ToolSpec("android_screen_timeout", "android.screen_timeout",
+             "CHANGES a phone setting: screen-off timeout in minutes", "10"),
+    ToolSpec("android_search", "android.search",
+             "search on the phone by opening the URL, then screenshot the page",
+             "images بلانت سيل"),
+    ToolSpec("android_open_url", "android.open_url", "open one link on the phone", "https://example.com"),
 )
 
 

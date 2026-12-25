@@ -27,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from jarvis.android import adb_server
+
 # Where the bundled copy lives, relative to the project root. The app carries its
 # own adb so nothing depends on what is on his PATH or in a system folder.
 BUNDLED_ADB = Path("vendor") / "platform-tools" / "adb.exe"
@@ -36,6 +38,12 @@ BUNDLED_ADB_POSIX = Path("vendor") / "platform-tools" / "adb"
 # slowest one and still comes back in a few seconds.
 DEFAULT_TIMEOUT = 20.0
 PAIR_TIMEOUT = 25.0
+
+# JARVIS runs its own adb server, on its own port, so the copy he started from
+# C:\platform-tools keeps port 5037 and neither client kills the other's server.
+# Two servers of different versions on one port is what turns a connected phone into
+# "failed to authenticate"; JARVIS_ADB_SERVER_PORT=5037 shares the port again.
+DEFAULT_SERVER_PORT = adb_server.ISOLATED_PORT
 
 # The key events he asks for by name. Everything the phone understands is a number,
 # and the number is what gets sent; the name is his.
@@ -242,6 +250,15 @@ class AdbClient:
         self.serial = ""
 
     # -- running adb ------------------------------------------------------
+    def environment(self) -> dict[str, str]:
+        """The isolated adb server, and nothing that would silently override it."""
+        env = dict(os.environ)
+        env.pop("ADB_SERVER_SOCKET", None)
+        env["ANDROID_ADB_SERVER_PORT"] = (
+            os.environ.get("JARVIS_ADB_SERVER_PORT", "").strip() or str(DEFAULT_SERVER_PORT)
+        )
+        return env
+
     def _run_subprocess(self, args: Sequence[str], timeout: float, binary: bool) -> tuple[int, bytes, str]:
         if not self.adb_path:
             raise AdbMissing(
@@ -254,6 +271,7 @@ class AdbClient:
                 timeout=timeout,
                 shell=False,
                 check=False,
+                env=self.environment(),
             )
         except FileNotFoundError as exc:
             raise AdbMissing(f"adb was not found at {self.adb_path}") from exc
@@ -292,28 +310,57 @@ class AdbClient:
         return parse_devices(text)
 
     def pick(self) -> Device:
-        """The one phone to talk to, or the reason there is not exactly one."""
+        """The one phone to talk to, or the reason there is not exactly one.
+
+        One phone can reach adb twice - as 192.168.1.2:5555 and again as its mDNS
+        name - and two rows are not two phones. The selection collapses those and
+        prefers the address JARVIS saved, so "more than one device" stops being an
+        error he has to work around.
+        """
         found = self.devices()
+        if not found and self.serial and ":" in self.serial:
+            # JARVIS's own server starts empty: the connection his CMD made belongs
+            # to the other server, so reconnect the address we remember, once.
+            host, _, port = self.serial.partition(":")
+            try:
+                self.connect(host, int(port) if port.isdigit() else 5555)
+            except AdbError:
+                pass
+            found = self.devices()
         if not found:
             raise NoDevice("adb is installed but lists no phone")
-        ready = [item for item in found if item.connected]
-        if ready:
-            self.serial = ready[0].serial
-            return ready[0]
-        unauthorized = [item for item in found if item.state == "unauthorized"]
-        if unauthorized:
-            self.serial = unauthorized[0].serial
+
+        selection = adb_server.select_device(
+            [
+                adb_server.Device(serial=item.serial, state=item.state, model=item.model)
+                for item in found
+            ],
+            preferred=self.serial or None,
+        )
+        chosen = next((item for item in found if item.serial == selection.serial), None)
+        if selection.status == "ok" and chosen is not None:
+            self.serial = chosen.serial
+            return chosen
+        if selection.status == "unauthorized":
+            serial = selection.serial or ""
+            self.serial = serial or self.serial
             raise Unauthorized(
-                "the phone is connected but has not allowed debugging on it",
-                detail={"serial": unauthorized[0].serial},
+                adb_server.describe_reason("auth"),
+                detail={"serial": serial},
             )
-        offline = [item for item in found if item.state == "offline"]
-        if offline:
+        if selection.status == "offline":
+            serial = selection.serial or ""
+            self.serial = serial or self.serial
             raise Offline(
-                "the phone shows as offline; unplug and replug, or reconnect wireless",
-                detail={"serial": offline[0].serial},
+                adb_server.describe_reason("offline"),
+                detail={"serial": serial},
             )
-        raise NoDevice(f"no phone ready (states: {', '.join(item.state for item in found)})")
+        if selection.status == "multi_device":
+            raise ManyDevices(
+                adb_server.describe_selection(selection),
+                detail={"candidates": [item.public() for item in selection.candidates]},
+            )
+        raise NoDevice(adb_server.describe_reason("no_device"))
 
     def state(self) -> dict[str, Any]:
         """The connection readout, never an exception: this is what he asks first."""
@@ -330,12 +377,20 @@ class AdbClient:
             return {"state": exc.reason, "adb": self.adb_path, "devices": [], "detail": exc.detail}
         if not found:
             return {"state": "no_device", "adb": self.adb_path, "devices": []}
-        ready = [item for item in found if item.connected]
-        if ready:
-            self.serial = ready[0].serial
+        selection = adb_server.select_device(
+            [
+                adb_server.Device(serial=item.serial, state=item.state, model=item.model)
+                for item in found
+            ],
+            preferred=self.serial or None,
+        )
+        chosen = next((item for item in found if item.serial == selection.serial), None)
+        if selection.status == "ok" and chosen is not None:
+            self.serial = chosen.serial
             return {"state": "connected", "adb": self.adb_path,
                     "devices": [item.as_dict() for item in found],
-                    "device": ready[0].as_dict()}
+                    "device": chosen.as_dict(),
+                    "note": adb_server.describe_selection(selection)}
         if any(item.state == "unauthorized" for item in found):
             return {"state": "unauthorized", "adb": self.adb_path,
                     "devices": [item.as_dict() for item in found]}
@@ -441,6 +496,15 @@ class AdbClient:
             if line.startswith("package:"):
                 packages.append(line.split(":", 1)[1].strip())
         return packages
+
+    def third_party_packages(self) -> list[str]:
+        """Only the apps he installed: the list a refusal may show him."""
+        text = self._shell(["cmd", "package", "list", "packages", "-3"], timeout=25.0)
+        return [
+            line.strip().split(":", 1)[1].strip()
+            for line in text.splitlines()
+            if line.strip().startswith("package:")
+        ]
 
     def launch_package(self, package: str) -> str:
         """Start an app's launcher activity through monkey, which is what adb has."""

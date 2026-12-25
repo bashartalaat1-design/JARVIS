@@ -125,6 +125,11 @@ ToolName = Literal[
     "android_files",
     "android_record",
     "android_clipboard",
+    "android_stay_awake",
+    "android_doze_whitelist",
+    "android_screen_timeout",
+    "android_search",
+    "android_open_url",
 ]
 
 TOOLS_NEEDING_ARGUMENT = {
@@ -177,6 +182,9 @@ TOOLS_NEEDING_ARGUMENT = {
     "android_files",
     "android_record",
     "android_clipboard",
+    "android_screen_timeout",
+    "android_search",
+    "android_open_url",
 }
 TOOLS_NEEDING_CHAT = {"whatsapp_open_chat", "whatsapp_send_message"}
 # A URL can be longer than the 120 character "tool_argument", so for these two the
